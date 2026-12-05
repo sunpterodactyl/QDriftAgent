@@ -2,7 +2,7 @@
 
 A Gemini agent tries to keep a simulated, drifting qubit in spec for a simulated day. It is benchmarked against two standard recalibration policies, and every result is scored against hidden truth.
 
-> Status: the digital twin, the fitting and a developer viewer are built. The agent, baselines, scoring and evaluation are next (see [AGENT.md](AGENT.md) for the full plan and the rules).
+> Status: everything in the plan is built: twin, fitting, scoring, both baselines, the Gemini agent with operator chat, the evaluation grid, and all five UI tabs. Still to do: run the evaluation grid with Gemini, then deploy. See [AGENT.md](AGENT.md) for the full plan and the rules.
 
 ## The problem
 
@@ -15,13 +15,23 @@ We can only measure that against a system where we know the truth, so the first 
 ## How it works
 
 ```
-profiles/superconducting.yaml   device profile: hidden truth, drift, events, noise, costs
-app/twin.py      Model: the drifting qubit, its clock and its experiments
-app/fitting.py   Model: Lorentzian / Rabi / Ramsey fits with uncertainties
-app/plots.py     View helper: sweep plots, truth trajectory, timeline
-app/runner.py    Controller: the only entry point the UI may call
-app/app.py       View: Streamlit
-tests/           pytest suite for the twin and the fits
+procedures.md                       the method the agent follows (methods only, no true values)
+profiles/superconducting.yaml       single-qubit profile: hidden truth, drift, events, noise, costs
+profiles/superconducting_5q.yaml    five-qubit device (extends the single-qubit profile)
+app/twin.py       Model: drifting qubits, the clock, experiments
+app/fitting.py    Model: Lorentzian / Rabi / Ramsey fits with uncertainties
+app/memory.py     Model: RunLog (JSONL) and the agent's Notebook
+app/score.py      Model: metrics against hidden truth
+app/tools.py      Controller: tool schemas, validation, dispatch (shared by agent and baselines)
+app/baselines.py  Controller: full recalibration, fixed schedule, threshold trigger
+app/agent.py      Controller: Gemini loop (episodes, wait, step cap) and the operator chat
+app/cache.py      Controller: Gemini response cache by request hash
+app/runner.py     Controller: the only entry point the UI may call
+app/eval.py       Controller: methods × seeds grid -> runs/results.csv + runs/eval_chart.png
+app/plots.py      View helper: sweep plots, corrections timeline, device graph
+app/explain.py    View helper: plain-language fit verdicts and hover help
+app/app.py        View: Streamlit
+tests/            pytest suite (no Gemini calls: the agent is tested with a scripted model)
 ```
 
 ### The twin (`app/twin.py`)
@@ -68,13 +78,43 @@ The **Twin explorer** tab shows:
 - the hidden trajectory for any seed: `f_q`, π amplitude, T1, and the fidelity you would get if nobody ever recalibrated, with events marked and out-of-spec time shaded;
 - a manual calibration pass (spectroscopy → Rabi → Ramsey) at any hour, with adjustable sweep settings. You see the raw data, the fit, the fit's verdict, an optional truth overlay, and fidelity before and after.
 
-The other tabs (Live run, Compare, Evaluation) are placeholders until the agent and baselines land.
+The **Live run** tab runs a policy (the Gemini agent, a fixed schedule or a threshold trigger) and streams it:
+- **Corrections timeline:** frequency, π amplitude and fidelity over time. The true values (black) sit next to the calibration in use (blue steps). Markers show each spectroscopy, Rabi, Ramsey and quick check, and stars show applied corrections. Hover any marker for the reason the policy gave. You see the qubit jump, fall out of spec (red shading) and get pulled back.
+- **Step feed** in plain language, the **latest experiment** with its fit and verdict, the agent's **notebook**, and, at the end, a **scorecard** (in spec, overhead, frequency error, recovery time, Gemini calls).
+- **Replay:** any saved run in `runs/` goes through the same view.
 
-**Without a UI:** write PNGs to `runs/preview/`:
+The **Ask the agent** tab is a chat with the agent about the current run, a saved run, or calibration in general. It sees the run log and its notebook, never the hidden truth, and it cannot run experiments. Conversations are saved to `runs/chats/` and listed in a searchable pane on the left, so you can reopen and continue any past chat. That folder is kept out of git and the Docker image.
+
+The **Twin explorer** also shows a **device graph** when the profile has several qubits (try `superconducting_5q.yaml`). Nodes are coloured by fidelity and couplers labelled with the frequency gap; click a qubit to inspect it.
+
+**Compare** puts saved runs of the same seed side by side: a fidelity overlay of every policy plus each run's corrections timeline on a shared time axis. **Evaluation** shows the headline chart (in-spec % vs overhead %) and the results table from `runs/results.csv`. The sidebar's **Past sessions** pane lists saved runs with their scores; click one to replay it.
+
+Every metric has a hover explanation and every plot a "What is this?" popover. Fit results are written as plain sentences rather than "ok/converged".
+
+**Without a UI:**
 
 ```bash
-python app/runner.py --seed 1 --hours 48 --at 8
+python app/runner.py preview --seed 1 --hours 48 --at 8           # PNGs to runs/preview/
+python app/runner.py run --method threshold --seed 1 --hours 48   # run + score a baseline
+python app/runner.py run --method agent --seed 1 --hours 12 -v    # run the Gemini agent
 ```
+
+### Evaluation
+
+```bash
+python app/eval.py --workers 3        # 3 methods × seeds 1-3 × 48 h
+python app/eval.py --methods threshold fixed_schedule --hours 12   # baselines only, free
+```
+
+This writes `runs/results.csv` and `runs/eval_chart.png`. Completed saved runs with the same settings (and, for the agent, the same model) are reused, so rerunning only pays for missing runs. Pass `--fresh` to force new runs.
+
+### The agent
+
+- Put `GEMINI_API_KEY=...` in `.env` (locally) or use Secret Manager on Cloud Run. `GEMINI_MODEL` overrides the default model (`gemini-4-neon`). Agent runs record the model in their start step and run ID, so runs from different models stay distinguishable.
+- At each wake-up the agent gets a digest: clock, current calibration, instrument facts, notebook and recent steps. It then calls tools until it calls `wait(hours)` or reaches the cap of 8 calls.
+- Every tool call carries a one-line `reason`, which is what you see in the feed and on chart hovers.
+- The agent and the baselines go through the same `tools.act` path, with the same limits and the same Step format.
+- Gemini responses are cached in `runs/cache.json` by request hash, so replaying a seed is deterministic and free. Set `AGENT_CACHE=0` to disable the cache.
 
 ### Tests
 
@@ -82,14 +122,18 @@ python app/runner.py --seed 1 --hours 48 --at 8
 pytest
 ```
 
-The suite covers:
+The suite covers the following, and never calls Gemini:
 - seed determinism, and truth that stays the same regardless of chunking or which experiments ran;
 - the guaranteed demo jump;
 - experiment costs;
 - argument validation;
 - a calibrated qubit sitting above 0.99 fidelity and a jump pushing it below spec;
 - a full calibration pass that recovers truth on several seeds: frequency within 100 kHz, π amplitude within 3%, Ramsey fringe within 30 kHz;
-- noise-only and out-of-range data being flagged `ok = False`.
+- noise-only and out-of-range data being flagged `ok = False`;
+- tool validation, baselines reaching the horizon and recovering from the jump, reproducible runs;
+- the agent loop with a scripted model: rejected calls, nudges, the step cap, a missing key;
+- no hidden truth in the agent's digest, its log reads or the chat context;
+- the multi-qubit profile.
 
 ## Docker and Cloud Run
 

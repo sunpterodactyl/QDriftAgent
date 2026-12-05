@@ -1,9 +1,11 @@
 # Runtime dependencies (what the Docker image / Cloud Run needs).
-# Pinned to the versions this repo is tested with (Python 3.14).
+# Pinned to the versions this repo is tested with (Python 3.12 / 3.14).
 numpy==2.5.5          # twin physics, RNG
 scipy==1.18.1         # fitting.py (curve_fit)
 PyYAML==6.0.4         # device profiles
-matplotlib==3.11.2    # plots.py
+matplotlib==3.11.2    # plots.py (sweep plots)
+plotly==7.2.0         # plots.py (corrections timeline, device graph)
 pandas==3.1.2         # tables in the UI
 streamlit==1.68.0     # app.py
-# Added with agent.py: google-genai, python-dotenv
+google-genai==3.7.0   # agent.py (Gemini)
+python-dotenv==1.2.4  # local .env loading

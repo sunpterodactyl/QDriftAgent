@@ -11,3 +11,8 @@ __pycache__/
 
 # Scratch output from `python app/runner.py` (saved runs in runs/ stay tracked)
 runs/preview/
+
+# Operator chats (personal; not for git or the image)
+runs/chats/
+runs/*.lock
+runs/*.tmp

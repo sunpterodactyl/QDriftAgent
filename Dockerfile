@@ -29,6 +29,7 @@ RUN pip install -r requirements.txt
 # Unprivileged user; it owns runs/ so live runs can be written at runtime.
 RUN useradd --create-home --uid 1000 app
 
+COPY --chown=app:app procedures.md ./
 COPY --chown=app:app profiles/ profiles/
 COPY --chown=app:app app/ app/
 # Saved runs, results.csv and the demo cache ship inside the image (AGENT.md).
