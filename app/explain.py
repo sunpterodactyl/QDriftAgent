@@ -30,10 +30,20 @@ METRIC_HELP = {
                  "above 0.95. Lower means faster detection and correction."),
     "model_calls": ("Gemini requests made during the run. Cached replays reuse stored answers and cost "
                     "nothing."),
-    "events": ("Hidden disturbances in this window: frequency jumps (the qubit suddenly moves a few MHz) "
-               "and T1 drops (coherence collapses for a few hours)."),
+    "events": ("Hidden disturbances: frequency jumps (the qubit moves a few MHz for good), noise bursts (it moves "
+               "and comes back within the hour), readout drift (measurements read low; the qubit is fine), TLS "
+               "defects (a defect next to the qubit splits its line), and T1 drops (coherence collapses for hours)."),
     "clock": "Simulated time. The policy decides when to wake up; the harness owns the clock.",
     "residual": "Root-mean-square gap between data and fit. Shot noise alone gives about 0.02.",
+    "wasted_recal": ("Minutes of spectroscopy, Rabi or Ramsey started while the qubit was actually still in "
+                     "spec: recalibrating a healthy qubit, e.g. chasing a readout false alarm. Lower is better."),
+    "detection_rate": ("Share of observable hidden faults (jumps, noise bursts, readout drift, TLS defects) for "
+                       "which the agent recorded any non-healthy hypothesis while the fault was relevant."),
+    "diagnosis_accuracy": ("Share of observable faults where the agent's final hypothesis named the right "
+                           "fault. Fixed before any run; see score.py for the exact rule."),
+    "detection_latency": "Average hours from a fault's onset to the agent's first non-healthy hypothesis.",
+    "prediction_hit_rate": ("Share of the agent's predictions ('the next quick check will read at least X') "
+                            "that came true. Measures whether its model of the qubit is right, not just its actions."),
     "r2": "Fraction of the data's variation the model explains. Close to 1 means the curve fits well.",
 }
 
@@ -69,7 +79,7 @@ Shaded regions are out of spec.""",
 - **Black line:** the true value (revealed only in this developer view).
 - **Blue steps:** the calibration the policy is using.
 - **Markers:** experiments (◆ spectroscopy, ■ Rabi, ▲ Ramsey, ● quick check).
-- **★ Stars:** a correction applied with `update_params`.
+- **Stars:** a correction applied with `update_params`.
 
 A frequency jump shows up as the black line leaping away from the blue steps. Fidelity then drops
 below the dashed spec line (red shading) until a correction lands the blue line back on the black.
@@ -96,6 +106,8 @@ frequency gap between the pair. Click a qubit to inspect it below.""",
 # --------------------------------------------------------------------------
 
 _PROBLEM_PLAIN = {
+    "second peak not resolved": "there is no clear second line, so this is probably a single peak",
+    "peaks closer than their width": "the two lines overlap too much to separate",
     "low contrast": "the signal barely rises above the measurement noise",
     "peak centre outside sweep": "the best-fit peak lies outside the frequencies we scanned",
     "centre uncertainty larger than linewidth": "the peak position is too uncertain to use",
@@ -129,36 +141,41 @@ def explain_fit(kind: str, fit: dict, settings: dict | None = None) -> str:
     """One or two sentences saying what the fit found and whether to trust it."""
     settings = settings or {}
     if not fit or not fit.get("params"):
-        return f"⚠️ **No usable fit.** {fit.get('message', '') if fit else ''}".strip()
+        return f"**No usable fit.** {fit.get('message', '') if fit else ''}".strip()
     p, se = fit["params"], fit.get("stderr", {})
     if not fit.get("ok"):
-        return (f"⚠️ **Don't trust this fit:** {_plain_problems(fit.get('message', ''))}. "
+        return (f"**Don't trust this fit:** {_plain_problems(fit.get('message', ''))}. "
                 "Its numbers should not be applied. Re-measure with a wider or denser sweep.")
     snr = _snr(fit)
     snr_txt = f" The signal is about {snr:.0f}× the noise." if snr else ""
+    if kind == "spectroscopy" and "f1" in p:
+        return (f"**Two lines: {p['f1']:.6f} and {p['f2']:.6f} GHz**, split by {(p['f2'] - p['f1']) * 1e3:.2f} MHz. "
+                "A split line is the signature of a defect (TLS) hybridising with the qubit.")
     if kind == "spectroscopy":
-        return (f"✅ **Qubit found at {p['f0']:.6f} GHz** (± {se.get('f0', 0) * 1e6:.0f} kHz), "
+        return (f"**Qubit found at {p['f0']:.6f} GHz** (± {se.get('f0', 0) * 1e6:.0f} kHz), "
                 f"line about {2 * p['hwhm'] * 1e3:.2f} MHz wide.{snr_txt} "
                 "This is the frequency to drive the qubit at.")
     if kind == "rabi":
-        return (f"✅ **A full flip (π pulse) needs amplitude {p['pi_amp']:.4f}** "
+        return (f"**A full flip (π pulse) needs amplitude {p['pi_amp']:.4f}** "
                 f"(± {se.get('pi_amp', 0):.4f}). Contrast reaches {p['amp']:.2f} "
                 f"(ideal ≈ 0.93 after readout error).{snr_txt}")
     if kind == "ramsey":
         extra = settings.get("extra_detuning")
-        txt = f"✅ **Fringes at {p['freq']:.3f} MHz** (± {se.get('freq', 0) * 1e3:.0f} kHz)"
+        txt = f"**Fringes at {p['freq']:.3f} MHz** (± {se.get('freq', 0) * 1e3:.0f} kHz)"
         if extra is not None:
             off_khz = (p["freq"] - extra) * 1e3
             side = "above" if off_khz > 0 else "below"
             txt += (f". After removing the deliberate {extra:g} MHz detuning, the qubit sits "
                     f"**{abs(off_khz):.0f} kHz {side}** the drive")
         return txt + f". Coherence T2* ≈ {p['t2']:.1f} µs.{snr_txt}"
-    return "✅ Fit passed its checks."
+    return "Fit passed its checks."
 
 
 FIT_PARAM_LABELS = {
     "lorentzian": {"f0": "Peak centre (GHz)", "hwhm": "Half-width (GHz)", "amp": "Peak height",
                    "offset": "Baseline"},
+    "double_lorentzian": {"f1": "Lower line (GHz)", "f2": "Upper line (GHz)", "hwhm": "Half-width (GHz)",
+                          "a1": "Lower height", "a2": "Upper height", "offset": "Baseline"},
     "rabi": {"pi_amp": "π amplitude", "amp": "Contrast", "offset": "Baseline"},
     "ramsey": {"freq": "Fringe frequency (MHz)", "t2": "T2* (µs)", "amp": "Fringe amplitude",
                "offset": "Baseline", "phase": "Phase (rad)"},
@@ -168,12 +185,8 @@ FIT_PARAM_LABELS = {
 # Step feed
 # --------------------------------------------------------------------------
 
-TOOL_ICON = {"start": "🚀", "quick_check": "🩺", "run_spectroscopy": "📡", "run_rabi": "🔁",
-             "run_ramsey": "〰️", "fit": "📈", "update_params": "🛠️", "write_note": "📝",
-             "read_log": "📖", "wait": "💤", "error": "⛔"}
-
 KIND_OF_TOOL = {"run_spectroscopy": "spectroscopy", "run_rabi": "rabi", "run_ramsey": "ramsey",
-                "quick_check": "quick_check"}
+                "quick_check": "quick_check", "readout_check": "readout_check"}
 
 
 def describe_step(step: dict) -> str:
@@ -186,6 +199,12 @@ def describe_step(step: dict) -> str:
         return f"Run started: {a.get('method')} on {a.get('qubit')} for {a.get('hours'):g} h."
     if tool == "quick_check":
         return f"Quick check read P(1) = **{r.get('p1', float('nan')):.3f}** ({r.get('cost_min', 0):.1f} min)."
+    if tool == "readout_check":
+        return (f"Readout check (no pulse) read P(1) = **{r.get('p1', float('nan')):.3f}**: the readout's "
+                f"false-1 rate ({r.get('cost_min', 0):.1f} min).")
+    if tool == "record_decision":
+        return (f"Decision: **{a.get('hypothesis', '?').replace('_', ' ')}** ({a.get('confidence', 0):.0%}): "
+                f"{a.get('plan', '')}")
     if tool == "run_spectroscopy":
         return (f"Spectroscopy {a['start']:.4f}–{a['stop']:.4f} GHz, {a['points']} points "
                 f"({r.get('cost_min', 0):.1f} min).")
@@ -204,6 +223,8 @@ def describe_step(step: dict) -> str:
                         f"({(new['freq_ghz'] - old['freq_ghz']) * 1e6:+.0f} kHz)")
         if old.get("pi_amp") != new.get("pi_amp"):
             bits.append(f"π amp {old['pi_amp']:.4f} → **{new['pi_amp']:.4f}**")
+        if old.get("flux_mhz", 0.0) != new.get("flux_mhz", 0.0):
+            bits.append(f"flux {old.get('flux_mhz', 0.0):+.2f} → **{new['flux_mhz']:+.2f} MHz**")
         return "Correction applied: " + ("; ".join(bits) or "no change") + "."
     if tool == "write_note":
         return f"Note: “{a.get('text', '')}”"

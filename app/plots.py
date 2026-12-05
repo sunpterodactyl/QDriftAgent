@@ -19,7 +19,10 @@ DATA_COLOR = "#2a6fdb"
 FIT_COLOR = "#e4572e"
 TRUTH_COLOR = "#222222"
 EST_COLOR = "#2a6fdb"
-EVENT_COLORS = {"freq_jump": "#e4572e", "t1_drop": "#9b59b6"}
+EVENT_COLORS = {"freq_jump": "#e4572e", "t1_drop": "#9b59b6", "noise_burst": "#f39c12",
+                "readout_drift": "#7f8c8d", "tls_defect": "#16a085"}
+EVENT_LABELS = {"t1_drop": "T1 drop", "noise_burst": "noise burst", "readout_drift": "readout drift",
+                "tls_defect": "TLS defect"}
 
 
 def _get(obj: Any, key: str):
@@ -67,7 +70,7 @@ def _mark_events(ax, events: Iterable[Mapping], hours: float):
         if e["t"] > hours:
             continue
         c = EVENT_COLORS.get(e["kind"], "grey")
-        if e["kind"] == "t1_drop":
+        if e["kind"] != "freq_jump":
             ax.axvspan(e["t"], min(e["t"] + e["duration_h"], hours), color=c, alpha=0.12, lw=0)
         else:
             ax.axvline(e["t"], color=c, ls=":", lw=1.2)
@@ -107,7 +110,8 @@ def plot_truth(series: Mapping[str, Iterable[float]], events: Iterable[Mapping],
     for a in axes:
         _mark_events(a, events, hours)
         a.grid(alpha=0.25)
-    axes[0].set_title("Hidden truth  (dotted: frequency jump · shaded: T1 drop)", fontsize=10)
+    axes[0].set_title("Hidden truth  (dotted: frequency jump · shaded: T1 drop, noise burst, readout drift, TLS)",
+                      fontsize=10)
     return fig
 
 
@@ -223,10 +227,10 @@ def plot_corrections(steps: list[Mapping], tl: Mapping | None = None, height: in
             fig.add_vrect(x0=a, x1=b, fillcolor=FIT_COLOR, opacity=0.09, line_width=0, row="all", col=1)
         for e in tl.get("events", []):
             c = EVENT_COLORS.get(e["kind"], "grey")
-            if e["kind"] == "t1_drop":
+            if e["kind"] != "freq_jump":
                 fig.add_vrect(x0=e["t"], x1=min(e["t"] + e["duration_h"], t_end), fillcolor=c,
-                              opacity=0.10, line_width=0, row="all", col=1)
-                label = "T1 drop"
+                              opacity=0.12, line_width=0, row="all", col=1)
+                label = EVENT_LABELS.get(e["kind"], e["kind"])
             else:
                 fig.add_vline(x=e["t"], line=dict(color=c, dash="dot", width=1.5), row="all", col=1)
                 label = f"jump {e['magnitude']:+.1f} MHz"
@@ -258,9 +262,18 @@ def plot_corrections(steps: list[Mapping], tl: Mapping | None = None, height: in
                                  text=[_hover(s) for s in pts], hovertemplate="%{text}<extra></extra>"),
                       row, 1)
 
+    # Agent decisions (diagnoses) on the fidelity row.
+    decs = [s for s in steps if s["tool"] == "record_decision" and "error" not in (s.get("result_summary") or {})]
+    if decs:
+        fig.add_trace(go.Scatter(
+            x=[s["sim_time"] for s in decs], y=[1.0] * len(decs), mode="markers", name="Decision",
+            marker=dict(symbol="diamond-tall", size=12, color="#111", line=dict(color="white", width=1)),
+            text=[_hover(s) for s in decs], hovertemplate="%{text}<extra></extra>"), 3, 1)
+
     # Applied corrections.
     ups = [s for s in steps if s["tool"] == "update_params" and "error" not in (s.get("result_summary") or {})]
-    fups = [s for s in ups if s["result_summary"]["old"]["freq_ghz"] != s["result_summary"]["new"]["freq_ghz"]]
+    fups = [s for s in ups if s["result_summary"]["old"]["freq_ghz"] != s["result_summary"]["new"]["freq_ghz"]
+            or s["result_summary"]["old"].get("flux_mhz", 0.0) != s["result_summary"]["new"].get("flux_mhz", 0.0)]
     aups = [s for s in ups if s["result_summary"]["old"]["pi_amp"] != s["result_summary"]["new"]["pi_amp"]]
     star = dict(symbol="star", size=15, color="#e4572e", line=dict(color="white", width=1))
     if fups:

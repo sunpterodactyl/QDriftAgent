@@ -52,6 +52,14 @@ def _calibrate(seed, at_hour, profile, qubit, cfg):
 # --------------------------------------------------------------------------
 
 
+def show_figure(fig, clear_figure: bool = True) -> None:
+    """Draw a matplotlib figure and free it (live runs redraw plots many times)."""
+    import matplotlib.pyplot as plt
+
+    st.pyplot(fig, clear_figure=clear_figure)
+    plt.close(fig)
+
+
 def help_popover(kind: str, label: str = "ℹ️ What is this?") -> None:
     with st.popover(label):
         st.markdown(PLOT_HELP[kind])
@@ -76,7 +84,7 @@ def render_fit_block(kind: str, result: dict, fit: dict | None, truth: dict | No
     head.markdown(f"**{ {'spectroscopy': 'Spectroscopy', 'rabi': 'Rabi', 'ramsey': 'Ramsey'}.get(kind, kind)}**")
     with pop:
         help_popover(kind, "ℹ️")
-    st.pyplot(plots.plot_result(result, fit, truth), clear_figure=True)
+    show_figure(plots.plot_result(result, fit, truth), clear_figure=True)
     if fit:
         st.markdown(explain.explain_fit(kind, fit, result.get("settings") or result.get("params")))
         with st.expander("Fit details"):
@@ -135,7 +143,12 @@ def sidebar_past_sessions(limit: int = 12) -> None:
                              help=f"Open {r['run_id']} in the Live run tab"):
             st.session_state["live_steps"] = runner.load_steps(r["run_id"])
             st.session_state["live_run_id"] = r["run_id"]
-            st.toast(f"Opened {name} (seed {c['seed']}) in Live run", icon=icon)
+            # Show it under its own profile / qubit / seed, so nothing from
+            # another qubit is displayed against this selection.
+            st.session_state["profile_pick"] = c["profile"]
+            st.session_state["qubit_pick"] = c["qubit"]
+            st.session_state["seed_pick"] = int(c["seed"])
+            st.toast(f"Opened {name} ({c['qubit']}, seed {c['seed']}) in Live run", icon=icon)
             st.rerun()
     if len(runs) > len(shown):
         st.sidebar.caption(f"Showing {len(shown)} of {len([r for r in runs if r.get('method') in pick])}. "
@@ -145,21 +158,25 @@ def sidebar_past_sessions(limit: int = 12) -> None:
 def sidebar_controls() -> dict:
     st.sidebar.header("Simulation")
     profiles = runner.list_profiles()
-    profile = st.sidebar.selectbox("Device profile", profiles,
-                                   index=profiles.index("superconducting.yaml")
-                                   if "superconducting.yaml" in profiles else 0,
-                                   help="Single qubit, or a multi-qubit device (superconducting_5q).")
+    # Pending selections from Past sessions / the device graph are applied
+    # before the widgets exist (Streamlit forbids changing them afterwards).
+    for k in ("profile", "qubit", "seed"):
+        if f"{k}_pick" in st.session_state:
+            st.session_state[k] = st.session_state.pop(f"{k}_pick")
+    if st.session_state.get("profile") not in profiles:
+        st.session_state["profile"] = "superconducting.yaml" if "superconducting.yaml" in profiles else profiles[0]
+    profile = st.sidebar.selectbox("Device profile", profiles, key="profile",
+                                   help="Single qubit, the faults scenario, or a multi-qubit device (superconducting_5q).")
     qubits = runner.profile_qubits(profile)
     if len(qubits) > 1:
-        if "qubit_pick" in st.session_state:          # set by clicking the device graph
-            st.session_state["qubit"] = st.session_state.pop("qubit_pick")
         if st.session_state.get("qubit") not in qubits:
             st.session_state["qubit"] = qubits[0]
         qubit = st.sidebar.selectbox("Qubit", qubits, key="qubit",
                                      help="Runs and the explorer act on this qubit. You can also click it in the device graph.")
     else:
         qubit = qubits[0]
-    seed = st.sidebar.number_input("Seed", min_value=0, max_value=10_000, value=1, step=1,
+    st.session_state.setdefault("seed", 1)
+    seed = st.sidebar.number_input("Seed", min_value=0, max_value=10_000, step=1, key="seed",
                                    help="Same seed means the same hidden drift and events, for every method.")
     st.sidebar.divider()
     ok, info = runner.agent_available()
@@ -188,12 +205,85 @@ def _experiment_pairs(steps: list[dict]) -> list[tuple[dict, dict | None]]:
 
 
 def render_step(step: dict) -> None:
-    icon = explain.TOOL_ICON.get(step["tool"], "•")
     reason = step.get("reason") or ""
-    line = f"{icon} `t={step['sim_time']:.2f} h` {explain.describe_step(step)}"
+    line = f"`t={step['sim_time']:.2f} h` **{step['tool']}**: {explain.describe_step(step)}"
     if reason and step["tool"] not in ("start",):
         line += f"  \n<span style='opacity:.7'>↳ <i>{reason}</i></span>"
     st.markdown(line, unsafe_allow_html=True)
+
+
+def _fmt_args(args: dict) -> str:
+    def v(x):
+        return f"{x:.6g}" if isinstance(x, float) else (f"“{x[:40]}…”" if isinstance(x, str) and len(x) > 40 else repr(x))
+    return ", ".join(f"{k}={v(x)}" for k, x in (args or {}).items())
+
+
+def render_tool_stream(events: list[dict] | None, box, n: int = 40, steps: list[dict] | None = None) -> None:
+    """Tool calls as published on the run's event bus (newest first).
+
+    For a replayed run there is no live bus, so finished calls are rebuilt
+    from the saved steps.
+    """
+    if events is None:
+        events = [{"phase": "finished", "tool": s["tool"], "args": s["args"], "reason": s.get("reason", ""),
+                   "sim_time": s["sim_time"], "ok": "error" not in (s.get("result_summary") or {}),
+                   "summary": explain.describe_step(s).replace("**", ""), "duration_s": None}
+                  for s in (steps or []) if s["tool"] not in ("start", "error")]
+    rows: list[dict] = []
+    for ev in events:                        # pair each 'finished' with its 'started'
+        if ev.get("phase") == "finished" and rows and rows[-1]["phase"] == "started" and rows[-1]["tool"] == ev["tool"]:
+            rows[-1] = ev
+        else:
+            rows.append(ev)
+    with box.container(height=430):
+        if not rows:
+            st.caption("Tool calls stream here as the policy makes them.")
+        for ev in reversed(rows[-n:]):
+            tag = "running" if ev["phase"] == "started" else ("ok" if ev.get("ok") else "error")
+            line = f"`[{tag}]` `t={ev['sim_time']:.2f} h` **{ev['tool']}**({_fmt_args(ev.get('args'))})"
+            if ev["phase"] == "finished":
+                dur = f" · {ev['duration_s']:.2f} s" if ev.get("duration_s") is not None else ""
+                line += f"  \n→ {ev.get('summary', '')}{dur}"
+            if ev.get("reason"):
+                line += f"  \n<span style='opacity:.7'>↳ <i>{ev['reason']}</i></span>"
+            st.markdown(line, unsafe_allow_html=True)
+
+
+HYPOTHESIS_LABEL = {"healthy": "🟢 healthy", "slow_drift": "🟡 slow drift", "frequency_jump": "🔴 frequency jump",
+                    "transient_noise": "🟠 transient noise", "readout_degradation": "🟣 readout degradation",
+                    "tls_defect": "🔵 TLS defect", "amplitude_drift": "🟡 amplitude drift",
+                    "coherence_loss": "🟤 coherence loss", "unknown": "⚪ unknown"}
+
+
+def render_decisions(steps: list[dict], box, reveal: bool) -> None:
+    """The agent's decision cards: observation → hypothesis → plan → prediction → outcome."""
+    decs = runner.decisions_of(steps)
+    dec_steps = [s for s in steps if s["tool"] == "record_decision" and "error" not in s["result_summary"]]
+    with box.container(height=430):
+        if not decs:
+            st.caption("The agent's diagnoses appear here: what it saw, what it thinks is wrong, what it will do, "
+                       "and what it predicts. Baselines don't make decisions.")
+            return
+        for d, s in reversed(list(zip(decs, dec_steps))):
+            with st.container(border=True):
+                st.markdown(f"`t={d['sim_time']:.2f} h` **{HYPOTHESIS_LABEL.get(d['hypothesis'], d['hypothesis'])}** "
+                            f"· confidence {d['confidence']:.0%}")
+                st.markdown(f"**Saw:** {d['observation']}  \n**Plan:** {d['plan']}")
+                if "expect_p1_min" in d:
+                    if d["prediction_hit"] is None:
+                        res = "⏳ not checked yet"
+                    else:
+                        res = (f"{'✅' if d['prediction_hit'] else '❌'} next quick check read "
+                               f"{d['checked_p1']:.3f} at t={d['checked_at']:.2f} h")
+                    st.markdown(f"**Predicted:** next quick check ≥ {d['expect_p1_min']:.3f} · {res}")
+                if reveal and s.get("truth_at_step"):
+                    act = [k for k in s["truth_at_step"].get("active_events", []) if k != "freq_jump"]
+                    st.caption("Hidden truth at this moment: " + (", ".join(act) if act else "no transient fault active")
+                               + f" · true fidelity {s['truth_at_step']['fidelity']:.3f}")
+                th = runner.thoughts_before(steps, s)
+                if th:
+                    with st.expander("Gemini's reasoning"):
+                        st.markdown(th)
 
 
 def render_feed(steps: list[dict], box, n: int = 14) -> None:
@@ -253,6 +343,28 @@ def render_scorecard(rep: dict) -> None:
     c[4].metric("Gemini calls", sc["model_calls"],
                 f"{sc['prompt_tokens'] + sc['output_tokens']:,} tokens" if sc["model_calls"] else None,
                 delta_color="off", help=METRIC_HELP["model_calls"])
+    c2 = st.columns(5)
+    c2[0].metric("Wasted recalibration", f"{sc['wasted_recal_min']:.0f} min", help=METRIC_HELP["wasted_recal"])
+    d = sc.get("diagnosis")
+    if d:
+        pct = lambda v: "–" if v is None else f"{100 * v:.0f} %"  # noqa: E731
+        c2[1].metric("Faults detected", pct(d["detection_rate"]), help=METRIC_HELP["detection_rate"])
+        c2[2].metric("Diagnosed correctly", pct(d["diagnosis_accuracy"]), help=METRIC_HELP["diagnosis_accuracy"])
+        c2[3].metric("Detection latency", "–" if d["mean_detection_latency_h"] is None
+                     else f"{d['mean_detection_latency_h']:.2f} h", help=METRIC_HELP["detection_latency"])
+        c2[4].metric("Predictions correct", pct(d["prediction_hit_rate"]),
+                     f"{d['n_predictions_checked']} checked", delta_color="off", help=METRIC_HELP["prediction_hit_rate"])
+        if d["events"]:
+            st.markdown("**Event stream:** each hidden fault, when the agent noticed it, and what it concluded")
+            ev = pd.DataFrame(d["events"])
+            ev["truth"] = ev["kind"]
+            st.dataframe(ev[["t", "truth", "detected", "latency_h", "final_hypothesis", "correct"]].round(2),
+                         hide_index=True, width="stretch", column_config={
+                             "t": st.column_config.NumberColumn("onset (h)"),
+                             "truth": st.column_config.TextColumn("hidden fault", help=METRIC_HELP["events"]),
+                             "latency_h": st.column_config.NumberColumn("noticed after (h)"),
+                             "final_hypothesis": st.column_config.TextColumn("agent's diagnosis"),
+                             "correct": st.column_config.CheckboxColumn("right?")})
     if sc["recoveries"]:
         df = pd.DataFrame(sc["recoveries"])[["kind", "t", "magnitude", "recovery_h", "recovered"]]
         st.dataframe(df.round(3), hide_index=True, width="stretch", column_config={
@@ -284,19 +396,28 @@ def tab_live(ctrl: dict) -> None:
         help_popover("corrections")
     chart_box = st.empty()
     left, right = st.columns([1.1, 1])
-    left.markdown("#### Step feed")
-    feed_box = left.empty()
+    t_calls, t_dec, t_feed = left.tabs(["🔧 Tool calls", "🧭 Decisions", "📜 Step feed"])
+    calls_box, dec_box, feed_box = t_calls.empty(), t_dec.empty(), t_feed.empty()
     right.markdown("#### Latest experiment")
     exp_box = right.empty()
 
     if go:
         steps: list[dict] = []
+        events: list[dict] = []
         st.session_state.pop("live_steps", None)
         n_draw = 0
+
+        def on_tool_event(ev: dict) -> None:   # event-bus subscriber: stream each call live
+            events.append(ev)
+            render_tool_stream(events, calls_box)
+
         with st.spinner("Running…"):
-            for step in runner.start_run(method, ctrl["seed"], float(hours), ctrl["profile"], ctrl["qubit"]):
+            for step in runner.start_run(method, ctrl["seed"], float(hours), ctrl["profile"], ctrl["qubit"],
+                                         on_tool_event=on_tool_event):
                 steps.append(step)
                 render_feed(steps, feed_box)
+                if step["tool"] == "record_decision":
+                    render_decisions(steps, dec_box, reveal)
                 if step["tool"] in ("start", "wait", "update_params", "error") or step["tool"] in EXPERIMENT_TOOLS:
                     n_draw += 1
                     render_status(steps, status_box, reveal)
@@ -306,15 +427,29 @@ def tab_live(ctrl: dict) -> None:
                     st.error(step["result_summary"]["error"])
         st.session_state["live_steps"] = steps
         st.session_state["live_run_id"] = steps[0]["run_id"]
+        st.session_state["live_events"] = events
+        st.session_state["live_events_run"] = steps[0]["run_id"]
         st.rerun()
 
     steps = st.session_state.get("live_steps")
+    if steps:
+        a = steps[0].get("args", {})
+        run_key = (a.get("profile"), a.get("qubit"), int(steps[0].get("seed", -1)))
+        if run_key != (ctrl["profile"], ctrl["qubit"], ctrl["seed"]):
+            status_box.info(
+                f"The last open run was for **{run_key[0]} · {run_key[1]} · seed {run_key[2]}**, not the current "
+                f"selection (**{ctrl['profile']} · {ctrl['qubit']} · seed {ctrl['seed']}**). Press **Run** for this "
+                "qubit, or open a run from **Past sessions**.")
+            return
     if not steps:
         status_box.info("Pick a policy and press **Run**, or open a run from **Past sessions** in the sidebar to replay it.")
         return
     render_status(steps, status_box, reveal)
     render_timeline(steps, reveal, chart_box, final=True, key="tl_final")
     render_feed(steps, feed_box, n=len(steps))
+    render_tool_stream(st.session_state.get("live_events") if st.session_state.get("live_events_run")
+                       == st.session_state.get("live_run_id") else None, calls_box, steps=steps)
+    render_decisions(steps, dec_box, reveal)
     render_latest_experiment(steps, exp_box, reveal)
 
     st.caption(f"Run `{st.session_state.get('live_run_id')}` · {len(steps)} steps")
@@ -501,7 +636,7 @@ def tab_twin(ctrl: dict) -> None:
         help_popover("truth")
     col_plot, col_info = st.columns([3, 1])
     with col_plot:
-        st.pyplot(plots.plot_truth(ex["series"], ex["events"], ex["threshold"], ex["f_ref_ghz"]),
+        show_figure(plots.plot_truth(ex["series"], ex["events"], ex["threshold"], ex["f_ref_ghz"]),
                   clear_figure=True)
     with col_info:
         fid = pd.Series(ex["series"]["fidelity_frozen"])
@@ -570,10 +705,13 @@ _SCORE_COLS = {
 
 
 def tab_compare(ctrl: dict) -> None:
-    groups = runner.compare_groups()
+    groups = [g for g in runner.compare_groups()
+              if (g["profile"], g["qubit"]) == (ctrl["profile"], ctrl["qubit"])]
     if not groups:
-        st.info("No saved runs yet. Run policies in **Live run**, or run `python app/eval.py`.")
+        st.info(f"No saved runs for **{ctrl['profile']} · {ctrl['qubit']}** yet. Run policies in **Live run**, "
+                f"or `python app/eval.py --profile {ctrl['profile']} --qubit {ctrl['qubit']}`.")
         return
+    st.caption(f"Saved runs for **{ctrl['profile']} · {ctrl['qubit']}** (change these in the sidebar).")
     g = st.selectbox(
         "Setting", range(len(groups)),
         format_func=lambda i: (f"seed {groups[i]['seed']} · {groups[i]['hours']:g} h · "
@@ -612,18 +750,19 @@ def tab_compare(ctrl: dict) -> None:
 
 
 def tab_eval(ctrl: dict) -> None:
-    res = runner.eval_results()
+    res = runner.eval_results(ctrl["profile"], ctrl["qubit"])
     if not res["rows"]:
-        st.info("No evaluation results yet. Run the grid from a terminal:\n\n"
-                "`python app/eval.py --workers 3`  (3 methods × seeds 1–3 × 48 h)")
+        st.info(f"No evaluation results for **{ctrl['profile']} · {ctrl['qubit']}** yet. Run the grid from a "
+                f"terminal:\n\n`python app/eval.py --profile {ctrl['profile']} --qubit {ctrl['qubit']} --workers 3`")
         return
+    st.caption(f"Scenario **{ctrl['profile']} · {ctrl['qubit']}** · `{res['path']}`")
     head, pop = st.columns([6, 1])
     head.markdown("#### In spec vs measurement overhead")
     with pop:
         help_popover("eval")
     c1, c2 = st.columns([1.4, 1])
     with c1:
-        st.pyplot(plots.plot_eval(res["rows"]), clear_figure=True)
+        show_figure(plots.plot_eval(res["rows"]), clear_figure=True)
     with c2:
         summ = [{"policy": plots.method_label(s["method"], s["model"]), "runs": s["runs"],
                  "in spec %": s["in_spec_mean"], "± in spec": s["in_spec_std"],
