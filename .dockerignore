@@ -1,0 +1,20 @@
+# Secrets: never bake into the image (use Secret Manager on Cloud Run)
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Local tooling
+.git/
+.gitignore
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.DS_Store
+
+# Not needed at runtime
+tests/
+pytest.ini
+requirements-dev.txt
+runs/preview/
