@@ -146,10 +146,12 @@ class Result:
 class Event:
     """A hidden disturbance. Only twin.py and score.py should look at these."""
 
-    kind: str                     # freq_jump | t1_drop
+    kind: str                     # freq_jump | t1_drop | noise_burst | readout_drift | tls_defect
     t: float                      # onset (h)
-    magnitude: float              # MHz for freq_jump, T1 factor for t1_drop
+    magnitude: float              # freq_jump/noise_burst: MHz; t1_drop: T1 factor;
+                                  # readout_drift: added p0_given_1; tls_defect: coupling g (MHz)
     duration_h: float = 0.0       # 0 for permanent events
+    aux: float = 0.0              # tls_defect: TLS frequency (GHz)
 
     def active(self, t: float) -> bool:
         if self.kind == "freq_jump":
@@ -181,6 +183,28 @@ def rabi_p1(amp, pi_amp_true: float, detuning_mhz: float, pulse_us: float,
         contrast = np.where(omega_eff > 0, omega**2 / omega_eff**2, 0.0)
     p = contrast * np.sin(np.pi * omega_eff * pulse_us) ** 2
     return p * math.exp(-pulse_us / (2.0 * t1_us))
+
+
+def dressed_states(f_q_ghz: float, tls: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """(frequency GHz, qubit weight) of the states the drive can address.
+
+    With no TLS this is just the qubit. A TLS defect at f_tls with coupling g
+    hybridises with the qubit (avoided crossing): two states split by
+    sqrt(delta^2 + 4 g^2), each only partly qubit-like. Driving either one can
+    never fully flip the qubit, which caps the pi-pulse fidelity at its weight.
+    """
+    if not tls:
+        return [(f_q_ghz, 1.0)]
+    f_t, g = min(tls, key=lambda x: abs(x[0] - f_q_ghz))   # nearest defect dominates
+    d = (f_q_ghz - f_t) * 1e3
+    om = math.sqrt(d * d + 4.0 * g * g)
+    mid = 0.5 * (f_q_ghz + f_t)
+    return [(mid + om / 2e3, 0.5 * (1.0 + d / om)), (mid - om / 2e3, 0.5 * (1.0 - d / om))]
+
+
+def driven_state(f_drive_ghz: float, states: list[tuple[float, float]]) -> tuple[float, float]:
+    """The dressed state a drive at f_drive mostly addresses (the nearest one)."""
+    return min(states, key=lambda s: abs(s[0] - f_drive_ghz))
 
 
 def spectroscopy_p1(freq_ghz, f_q_ghz: float, hwhm_mhz: float,
@@ -237,7 +261,7 @@ class Twin:
         self._measure_h = 0.0
         self._n_exp = 0
         ip = p["initial_params"]
-        self._params = {"freq_ghz": float(ip["freq_ghz"]), "pi_amp": float(ip["pi_amp"])}
+        self._params = {"freq_ghz": float(ip["freq_ghz"]), "pi_amp": float(ip["pi_amp"]), "flux_mhz": 0.0}
 
     # ---------------------------------------------------------------- clock
 
@@ -333,44 +357,88 @@ class Twin:
             if not already:
                 events.append(Event("freq_jump", float(t), float(mag)))
 
+        # Ambiguous faults (faults profile). Drawn after everything above, so
+        # profiles without them keep exactly the same events as before.
+        for kind in ("noise_burst", "readout_drift", "tls_defect"):
+            cfg = ev_cfg.get(kind)
+            if not cfg:
+                continue
+            times = poisson_times(cfg.get("rate_per_h", 0.0))
+            fw = cfg.get("forced")
+            if fw:  # always drawn, used only if no such event falls in the window
+                tf = rng.uniform(fw["min_hour"], fw["max_hour"])
+                if not any(fw["min_hour"] <= t <= fw["max_hour"] for t in times):
+                    times.append(float(tf))
+            for t in sorted(times):
+                events.append(self._make_fault(kind, float(t), cfg, rng, events))
+
+        # Hidden flux response (MHz of qubit shift per MHz of flux offset).
+        self._flux_gain = float(rng.uniform(0.9, 1.1))
         events.sort(key=lambda e: e.t)
         return events
 
+    def _make_fault(self, kind: str, t: float, cfg: dict, rng, events: list[Event]) -> Event:
+        dur = float(rng.uniform(cfg["min_hours"], cfg["max_hours"]))
+        if kind == "noise_burst":
+            mag = rng.uniform(cfg["min_mhz"], cfg["max_mhz"]) * rng.choice([-1.0, 1.0])
+            return Event(kind, t, float(mag), dur)
+        if kind == "readout_drift":
+            return Event(kind, t, float(rng.uniform(cfg["min_p0"], cfg["max_p0"])), dur)
+        # tls_defect: placed close to where the (unbiased) qubit sits at onset.
+        g = float(rng.uniform(cfg["min_g_mhz"], cfg["max_g_mhz"]))
+        off = float(rng.uniform(-cfg["max_offset_mhz"], cfg["max_offset_mhz"]))
+        self._ensure_grid(t)
+        jumps = sum(e.magnitude for e in events if e.kind == "freq_jump" and e.active(t))
+        f_bare = float(self.profile["truth"]["f_q_ghz"]) + (self._freq_walk[self._grid_index(t)] + jumps) * 1e-3
+        return Event(kind, t, g, dur, aux=f_bare + off * 1e-3)
+
     # ------------------------------------------------------ hidden truth
 
-    def truth_at(self, t: float) -> dict:
-        """Hidden qubit parameters at time t (h). Twin/score/replay only."""
+    def truth_at(self, t: float, flux_mhz: float = 0.0) -> dict:
+        """Hidden qubit state at time t (h) for a given flux offset. Twin/score/replay only."""
         self._ensure_grid(t)
-        tr = self.profile["truth"]
+        tr, ro = self.profile["truth"], self.profile["readout"]
         i = self._grid_index(t)
-        jump_mhz = sum(e.magnitude for e in self._events if e.kind == "freq_jump" and e.active(t))
+        active = [e for e in self._events if e.active(t)]
+        shift_mhz = sum(e.magnitude for e in active if e.kind in ("freq_jump", "noise_burst"))
         t1 = float(tr["t1_us"])
-        for e in self._events:
-            if e.kind == "t1_drop" and e.active(t):
+        for e in active:
+            if e.kind == "t1_drop":
                 t1 *= e.magnitude
-        t2 = min(float(tr["t2_us"]), 2.0 * t1)
+        deph = float((self.profile.get("flux") or {}).get("dephasing_scale_mhz", 10.0))
+        t2 = min(float(tr["t2_us"]), 2.0 * t1) / (1.0 + abs(flux_mhz) / deph)
+        p0_given_1 = float(ro["p0_given_1"]) + sum(e.magnitude for e in active if e.kind == "readout_drift")
+        p1_given_0 = float(ro["p1_given_0"]) + sum(e.magnitude / 2 for e in active if e.kind == "readout_drift")
+        f_q = (float(tr["f_q_ghz"]) + (self._freq_walk[i] + shift_mhz) * 1e-3
+               + flux_mhz * self._flux_gain * 1e-3)
+        tls = [(e.aux, e.magnitude) for e in active if e.kind == "tls_defect"]
         return {
-            "t": float(t),
-            "f_q_ghz": float(tr["f_q_ghz"]) + (self._freq_walk[i] + jump_mhz) * 1e-3,
+            "t": float(t), "f_q_ghz": f_q,
             "pi_amp": float(tr["pi_amp"]) * math.exp(self._amp_log[i]),
-            "t1_us": t1,
-            "t2_us": t2,
+            "t1_us": t1, "t2_us": t2, "flux_mhz": float(flux_mhz),
+            "p1_given_0": p1_given_0, "p0_given_1": p0_given_1,
+            "tls": tls, "states": dressed_states(f_q, tls),
         }
 
     def truth(self) -> dict:
-        """Hidden qubit parameters now. Twin/score/replay only."""
-        return self.truth_at(self._t)
+        """Hidden qubit state now. Twin/score/replay only."""
+        return self.truth_at(self._t, self._params["flux_mhz"])
 
-    def fidelity_at(self, t: float, freq_ghz: float, pi_amp: float) -> float:
-        """True pi-pulse fidelity at time t for the given calibration."""
-        tr = self.truth_at(t)
-        det = (freq_ghz - tr["f_q_ghz"]) * 1e3
+    def _pulse_p1(self, amp, freq_ghz: float, tr: dict):
+        """Qubit excitation after a pulse at `freq_ghz`, via the addressed dressed state."""
+        f_s, w = driven_state(freq_ghz, tr["states"])
+        det = (freq_ghz - f_s) * 1e3
         pulse_us = self.profile["pulse"]["pi_pulse_ns"] * 1e-3
-        return float(rabi_p1(pi_amp, tr["pi_amp"], det, pulse_us, tr["t1_us"]))
+        return w * rabi_p1(amp, tr["pi_amp"] / math.sqrt(w), det, pulse_us, tr["t1_us"])
+
+    def fidelity_at(self, t: float, freq_ghz: float, pi_amp: float, flux_mhz: float = 0.0) -> float:
+        """True pi-pulse fidelity at time t for the given calibration."""
+        return float(self._pulse_p1(pi_amp, freq_ghz, self.truth_at(t, flux_mhz)))
 
     def fidelity_now(self) -> float:
         """True pi-pulse fidelity with the current params. Scorer only."""
-        return self.fidelity_at(self._t, self._params["freq_ghz"], self._params["pi_amp"])
+        p = self._params
+        return self.fidelity_at(self._t, p["freq_ghz"], p["pi_amp"], p["flux_mhz"])
 
     def events(self, fired_only: bool = False) -> list[dict]:
         """Hidden event schedule. Twin/score/replay only."""
@@ -383,9 +451,20 @@ class Twin:
         """Current calibration (what the controller believes). Not hidden."""
         return dict(self._params)
 
-    def set_params(self, freq: float | None = None, pi_amp: float | None = None) -> dict:
-        """Update the calibration used by subsequent pulses. Costs no time."""
+    def set_params(self, freq: float | None = None, pi_amp: float | None = None,
+                   flux: float | None = None) -> dict:
+        """Update the calibration used by subsequent pulses. Costs no time.
+
+        `flux` (MHz) biases a tunable qubit: its frequency moves by roughly the
+        same amount (the exact gain is hidden), and dephasing grows away from 0.
+        """
         lim = self.profile["limits"]
+        if flux is not None:
+            flux = float(flux)
+            fmax = float(lim.get("max_flux_mhz", 20.0))
+            if not (-fmax <= flux <= fmax):
+                raise ValueError(f"flux {flux} MHz outside [-{fmax}, {fmax}]")
+            self._params["flux_mhz"] = flux
         if freq is not None:
             freq = float(freq)
             lo, hi = lim["spec_window_ghz"]
@@ -411,8 +490,10 @@ class Twin:
                         "quick_check_shots": p["readout"]["quick_check_shots"],
                         "p1_given_0": p["readout"]["p1_given_0"],
                         "p0_given_1": p["readout"]["p0_given_1"]},
-            "cost": p["cost"],
-            "limits": p["limits"],
+            "cost": {**p["cost"], "readout_check_min": p["cost"].get("readout_check_min", p["cost"]["quick_check_min"])},
+            "limits": {**p["limits"], "max_flux_mhz": p["limits"].get("max_flux_mhz", 20.0)},
+            "flux": {"note": "qubit frequency shifts by roughly 1 MHz per MHz of flux offset; "
+                             "dephasing grows away from zero offset"},
             "spec": p["spec"],
         })
 
@@ -427,10 +508,9 @@ class Twin:
             raise ValueError(f"points must be in [{lim['min_points']}, {lim['max_points']}], got {points}")
         return points
 
-    def _measure(self, p1: np.ndarray, shots: int) -> np.ndarray:
-        """Apply readout (SPAM) error and binomial shot noise."""
-        ro = self.profile["readout"]
-        e01, e10 = ro["p1_given_0"], ro["p0_given_1"]
+    def _measure(self, p1: np.ndarray, shots: int, tr: dict) -> np.ndarray:
+        """Apply readout (SPAM) error, as it is at that moment, and binomial shot noise."""
+        e01, e10 = tr["p1_given_0"], tr["p0_given_1"]
         p_read = np.clip(e01 + (1.0 - e01 - e10) * np.asarray(p1), 0.0, 1.0)
         return self._meas_rng.binomial(shots, p_read) / shots
 
@@ -458,12 +538,13 @@ class Twin:
         if not (lo <= start < stop <= hi):
             raise ValueError(f"need {lo} <= start < stop <= {hi} GHz, got {start}, {stop}")
         t0 = self._t
-        tr = self.truth_at(t0)
+        tr = self.truth()
         pp = self.profile["pulse"]
         x = np.linspace(start, stop, points)
-        p1 = spectroscopy_p1(x, tr["f_q_ghz"], pp["spec_hwhm_mhz"], pp["spec_contrast"])
+        p1 = sum(w * spectroscopy_p1(x, f_s, pp["spec_hwhm_mhz"], pp["spec_contrast"])
+                 for f_s, w in tr["states"])
         shots = self.profile["readout"]["shots"]
-        y = self._measure(p1, shots)
+        y = self._measure(p1, shots, tr)
         settings = {"start": start, "stop": stop, "points": points, "shots": shots}
         return self._finish("spectroscopy", x, y, settings, t0,
                             self._cost("spectroscopy", points), "drive frequency (GHz)")
@@ -476,13 +557,11 @@ class Twin:
         if not (0.0 < max_amp <= lim):
             raise ValueError(f"max_amp must be in (0, {lim}], got {max_amp}")
         t0 = self._t
-        tr = self.truth_at(t0)
-        det = (self._params["freq_ghz"] - tr["f_q_ghz"]) * 1e3
-        pulse_us = self.profile["pulse"]["pi_pulse_ns"] * 1e-3
+        tr = self.truth()
         x = np.linspace(0.0, max_amp, points)
-        p1 = rabi_p1(x, tr["pi_amp"], det, pulse_us, tr["t1_us"])
+        p1 = self._pulse_p1(x, self._params["freq_ghz"], tr)
         shots = self.profile["readout"]["shots"]
-        y = self._measure(p1, shots)
+        y = self._measure(p1, shots, tr)
         settings = {"max_amp": max_amp, "points": points, "shots": shots,
                     "drive_freq_ghz": self._params["freq_ghz"]}
         return self._finish("rabi", x, y, settings, t0,
@@ -503,12 +582,13 @@ class Twin:
         if not math.isfinite(extra) or abs(extra) > 50.0:
             raise ValueError(f"extra_detuning must be within +/-50 MHz, got {extra}")
         t0 = self._t
-        tr = self.truth_at(t0)
-        fringe = extra + (tr["f_q_ghz"] - self._params["freq_ghz"]) * 1e3
+        tr = self.truth()
+        f_s, w = driven_state(self._params["freq_ghz"], tr["states"])
+        fringe = extra + (f_s - self._params["freq_ghz"]) * 1e3
         x = np.linspace(0.0, max_wait, points)
-        p1 = ramsey_p1(x, fringe, tr["t2_us"])
+        p1 = 0.5 + w * (ramsey_p1(x, fringe, tr["t2_us"]) - 0.5)   # partly-qubit state: less contrast
         shots = self.profile["readout"]["shots"]
-        y = self._measure(p1, shots)
+        y = self._measure(p1, shots, tr)
         settings = {"max_wait": max_wait, "points": points, "shots": shots,
                     "extra_detuning": extra, "drive_freq_ghz": self._params["freq_ghz"]}
         return self._finish("ramsey", x, y, settings, t0,
@@ -517,12 +597,23 @@ class Twin:
     def quick_check(self) -> Result:
         """Apply the current pi pulse once (many shots) and read P(1)."""
         t0 = self._t
-        tr = self.truth_at(t0)
-        det = (self._params["freq_ghz"] - tr["f_q_ghz"]) * 1e3
-        pulse_us = self.profile["pulse"]["pi_pulse_ns"] * 1e-3
-        p1 = rabi_p1([self._params["pi_amp"]], tr["pi_amp"], det, pulse_us, tr["t1_us"])
+        tr = self.truth()
+        p1 = self._pulse_p1([self._params["pi_amp"]], self._params["freq_ghz"], tr)
         shots = self.profile["readout"]["quick_check_shots"]
-        y = self._measure(p1, shots)
+        y = self._measure(p1, shots, tr)
         settings = {"shots": shots, **self.params()}
         return self._finish("quick_check", [self._params["pi_amp"]], y, settings, t0,
                             float(self.profile["cost"]["quick_check_min"]), "pi amplitude (arb.)")
+
+    def readout_check(self) -> Result:
+        """Measure the qubit with NO pulse (it should be in |0>) and read P(1).
+
+        Reads p1_given_0 directly: a value well above the instrument's nominal
+        readout error means the readout itself has degraded, not the qubit.
+        """
+        t0 = self._t
+        tr = self.truth()
+        shots = self.profile["readout"]["quick_check_shots"]
+        y = self._measure(np.array([0.0]), shots, tr)
+        cost = float(self.profile["cost"].get("readout_check_min", self.profile["cost"]["quick_check_min"]))
+        return self._finish("readout_check", [0.0], y, {"shots": shots}, t0, cost, "no pulse")

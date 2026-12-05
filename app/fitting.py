@@ -31,6 +31,12 @@ def lorentzian(f, f0, hwhm, amp, offset):
     return offset + amp * hwhm**2 / ((f - f0) ** 2 + hwhm**2)
 
 
+def double_lorentzian(f, f1, f2, hwhm, a1, a2, offset):
+    """Two lines of equal width: a split (avoided-crossing) spectroscopy line."""
+    f = np.asarray(f, dtype=float)
+    return offset + a1 * hwhm**2 / ((f - f1) ** 2 + hwhm**2) + a2 * hwhm**2 / ((f - f2) ** 2 + hwhm**2)
+
+
 def rabi_curve(a, pi_amp, amp, offset):
     a = np.asarray(a, dtype=float)
     return offset + amp * np.sin(np.pi * a / (2.0 * pi_amp)) ** 2
@@ -43,12 +49,15 @@ def ramsey_curve(t, freq, t2, amp, offset, phase):
 
 MODELS: dict[str, tuple[Callable, tuple[str, ...]]] = {
     "lorentzian": (lorentzian, ("f0", "hwhm", "amp", "offset")),
+    "double_lorentzian": (double_lorentzian, ("f1", "f2", "hwhm", "a1", "a2", "offset")),
     "rabi": (rabi_curve, ("pi_amp", "amp", "offset")),
     "ramsey": (ramsey_curve, ("freq", "t2", "amp", "offset", "phase")),
 }
 
 # Which experiment kind each model fits (used by tools for validation).
 MODEL_FOR_KIND = {"spectroscopy": "lorentzian", "rabi": "rabi", "ramsey": "ramsey"}
+# Models that may be fitted to each experiment kind (first is the default).
+MODELS_FOR_KIND = {"spectroscopy": ("lorentzian", "double_lorentzian"), "rabi": ("rabi",), "ramsey": ("ramsey",)}
 
 
 # --------------------------------------------------------------------------
@@ -86,6 +95,22 @@ def initial_guess(model: str, x, y) -> list[float]:
         hwhm = max(width / 2.0, span / (4.0 * len(x)))
         return [float(x[i]), hwhm, max(amp, 1e-3), offset]
 
+    if model == "double_lorentzian":
+        from scipy.signal import find_peaks
+
+        offset = float(np.median(y))
+        k = max(3, len(x) // 40) | 1
+        ys = np.convolve(y, np.ones(k) / k, mode="same")
+        step = span / max(len(x) - 1, 1)
+        peaks, props = find_peaks(ys, prominence=max(0.02, 0.15 * float(ys.max() - offset)))
+        order = peaks[np.argsort(props["prominences"])[::-1]] if len(peaks) else np.array([int(np.argmax(ys))])
+        i1 = int(order[0])
+        single = initial_guess("lorentzian", x, y)
+        hw = max(single[1] / 2.0, 2 * step)
+        i2 = int(order[1]) if len(order) > 1 else int(np.clip(i1 + max(2, int(2 * hw / step)), 0, len(x) - 1))
+        return [float(x[i1]), float(x[i2]), hw, max(float(y[i1] - offset), 1e-3),
+                max(float(y[i2] - offset), 1e-3), offset]
+
     if model == "rabi":
         f = _dominant_frequency(x, y)  # cos frequency = 1 / (2 pi_amp)
         pi_amp = 1.0 / (2.0 * f) if f > 0 else span / 2.0
@@ -102,6 +127,8 @@ def _bounds(model: str, x: np.ndarray, y: np.ndarray):
     span = float(x.max() - x.min()) or 1.0
     if model == "lorentzian":
         return ([x.min() - 0.1 * span, 1e-6, 0.0, -0.5], [x.max() + 0.1 * span, span, 1.5, 1.5])
+    if model == "double_lorentzian":
+        return ([x.min(), x.min(), 1e-6, 0.0, 0.0, -0.5], [x.max(), x.max(), span, 1.5, 1.5, 1.5])
     if model == "rabi":
         # pi_amp above 4x the sweep is not constrained by the data.
         return ([span / (2.0 * len(x)), 0.0, -0.5], [4.0 * span, 1.5, 1.5])
@@ -180,7 +207,8 @@ def fit(model: str, x, y, p0: list[float] | None = None) -> dict:
     if not all(np.isfinite(perr)):
         problems.append("uncertainties not finite")
     # Signal must stand clear of the noise floor.
-    if params["amp"] < 4.0 * rms or params["amp"] < 3.0 * stderr["amp"]:
+    amp_key = "amp" if "amp" in params else None
+    if amp_key and (params[amp_key] < 4.0 * rms or params[amp_key] < 3.0 * stderr[amp_key]):
         problems.append(f"low contrast (amp {params['amp']:.3f} vs residual {rms:.3f})")
     if model == "lorentzian":
         step = float(np.median(np.diff(np.sort(x))))
@@ -190,6 +218,16 @@ def fit(model: str, x, y, p0: list[float] | None = None) -> dict:
             problems.append("peak centre outside sweep")
         if stderr["f0"] > params["hwhm"]:
             problems.append("centre uncertainty larger than linewidth")
+    elif model == "double_lorentzian":
+        if params["f1"] > params["f2"]:   # report lines in frequency order
+            for a, b in (("f1", "f2"), ("a1", "a2")):
+                params[a], params[b] = params[b], params[a]
+                stderr[a], stderr[b] = stderr[b], stderr[a]
+        weak = min(params["a1"], params["a2"])
+        if weak < 4.0 * rms or weak < 3.0 * max(stderr["a1"], stderr["a2"]):
+            problems.append("second peak not resolved above the noise")
+        if (params["f2"] - params["f1"]) < params["hwhm"]:
+            problems.append("peaks closer than their width (not resolved)")
     elif model == "rabi":
         if params["pi_amp"] > x.max():
             problems.append("pi amplitude beyond sweep range")

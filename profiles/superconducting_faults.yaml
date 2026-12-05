@@ -1,0 +1,49 @@
+# Faults scenario: the single-qubit profile plus ambiguous faults that need
+# diagnosis, not just recalibration. Everything under `events` is HIDDEN.
+#
+#   noise_burst    looks exactly like a frequency jump, but reverts by itself.
+#                  Recalibrating during it leaves you miscalibrated once it ends.
+#   readout_drift  measured P(1) falls although the qubit is fine; only the
+#                  readout degraded. Recalibrating cannot help.
+#   tls_defect     a two-level-system defect next to the qubit frequency splits
+#                  the line (avoided crossing). Recalibrating cannot restore the
+#                  fidelity; moving the qubit away with flux can.
+#
+# The freq_jump / t1_drop events and the forced jump come from the base profile
+# unchanged. Each fault also has a forced window so every seed contains one.
+
+extends: superconducting.yaml
+name: superconducting_faults
+
+events:
+  noise_burst:
+    rate_per_h: 0.04
+    min_mhz: 1.5
+    max_mhz: 3.0
+    min_hours: 0.25
+    max_hours: 0.75
+    forced: {min_hour: 10.0, max_hour: 14.0}
+  readout_drift:
+    rate_per_h: 0.02
+    min_p0: 0.10           # added to p0_given_1 (p1_given_0 rises by half this)
+    max_p0: 0.20
+    min_hours: 2.0
+    max_hours: 5.0
+    forced: {min_hour: 17.0, max_hour: 21.0}
+  tls_defect:
+    rate_per_h: 0.015
+    min_g_mhz: 0.5         # coupling to the qubit
+    max_g_mhz: 0.9
+    max_offset_mhz: 0.4    # TLS sits this close to the qubit at onset
+    min_hours: 4.0
+    max_hours: 8.0
+    forced: {min_hour: 25.0, max_hour: 31.0}
+
+flux:
+  dephasing_scale_mhz: 10.0   # T2 / (1 + |flux| / this)
+
+limits:
+  max_flux_mhz: 20.0
+
+cost:
+  readout_check_min: 0.3

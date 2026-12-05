@@ -10,6 +10,10 @@ This document describes methods only. It never tells you the qubit's true parame
 - The frequency can also **jump** suddenly by a few MHz. After a jump, a π pulse at the old frequency stops working.
 - The π amplitude creeps slowly, by about a percent every few hours.
 - The coherence (T1) can drop temporarily. Contrast falls and Ramsey fringes decay faster. This usually does not need recalibrating, but it can make fits look worse.
+- On some devices, several other faults occur. They look alike at first but need different responses (see "Telling faults apart"):
+  - **Transient noise:** the frequency shifts for a short while, then returns by itself.
+  - **Readout degradation:** the measurement gets worse, but the qubit itself is fine.
+  - **TLS defect:** a two-level-system defect sits next to the qubit frequency and hybridises with it.
 
 As a rule of thumb, the spec is lost at about 1 MHz of frequency error or about 14% amplitude error.
 
@@ -38,6 +42,36 @@ Two π/2 pulses separated by a wait, with a deliberate `extra_detuning`. The fri
 - Sample at least 4 points per fringe period: points / max_wait > 4 × (expected fringe in MHz). A few µs of wait with ~80 points is a good default.
 - Fit with `ramsey`.
 
+### readout_check (is it the readout?)
+Measures with no pulse at all, so the qubit is in |0>, and reads P(1). This is the readout's false-1 rate. It should be close to the nominal p1_given_0 in the instrument facts. A value well above nominal (many standard errors; with 1000 shots one standard error is about 0.005) means the readout has degraded. Every P(1) you measure is then lower than the qubit really deserves, so recalibrating cannot help.
+
+### Flux bias (moving the qubit)
+`update_params(flux_mhz=...)` moves the qubit frequency by roughly the same number of MHz. The exact ratio is unknown, so always re-find the frequency with spectroscopy afterwards, then recheck the π amplitude. Dephasing grows away from zero offset, so return towards 0 when the reason for moving is gone.
+
+## Telling faults apart
+
+A low quick_check says *something* is wrong. Before spending 25 minutes on a recalibration, work out *what*:
+
+1. **Readout first (cheap).** Run `readout_check`. If it is well above nominal, the hypothesis is `readout_degradation`. Do not recalibrate. Work out what P(1) a healthy qubit would read with this worse readout, and judge future quick checks against that. Recheck the readout later; it may recover.
+2. **Transient or permanent?** A frequency jump and transient noise look identical at first. Transient noise reverts within about an hour, and a frequency set during it will be wrong once it ends. If the readout is fine and the drop is sudden, consider a short wait (0.25–0.5 h) and a second quick_check before recalibrating. Weigh the minutes out of spec against the risk of a wrong correction. If the drop persists, treat it as `frequency_jump` and recalibrate.
+3. **Split or odd line: TLS defect.** Suspect one when:
+   - the spectroscopy peak is wider than usual, lopsided or doubled;
+   - Rabi contrast stays low even on resonance;
+   - Ramsey fringes beat or lose contrast;
+   - a fresh recalibration still leaves the quick_check low.
+
+   Test it: fit the same spectroscopy with both `lorentzian` and `double_lorentzian` and compare the residuals. A clearly better two-line fit with a resolved splitting supports `tls_defect`. Recalibrating cannot fix this. Move the qubit away with flux, by several times the splitting (a few MHz). Then find the line again with spectroscopy around the expected new position, recalibrate, and later consider moving back.
+4. **Coherence loss.** Faster Ramsey decay with the frequency and amplitude intact. Usually no action beyond noting it.
+
+## Recording decisions
+
+Your reasoning is part of the result. Use `record_decision`:
+- **When you first see an anomaly, before acting on it.** Give what you observed, using numbers from the tools; your hypothesis; an honest confidence; your plan; and `expect_p1_min`, a checkable prediction of the next quick_check once your plan is done. Account for the readout when you predict.
+- **When new evidence changes your mind:** record a new decision. Your last hypothesis for an episode is the one that counts.
+- **When the problem is resolved:** record `healthy`.
+
+The digest shows whether your last prediction came true. If you keep being wrong, revise your model of the qubit and say so in your notebook.
+
 ## Judging a fit
 
 The fit tool computes the numbers. Your job is to decide whether to believe them.
@@ -55,5 +89,5 @@ The fit tool computes the numbers. Your job is to decide whether to believe them
 - Quick checks are cheap. Use them to decide whether a full recalibration is needed.
 - After a recalibration, confirm with a quick_check before going to sleep.
 - Choose your wait time deliberately. Sleep longer when things have been stable, and check back sooner after an event or a marginal reading.
-- Write a short note whenever you learn something worth remembering: a jump, a trend, a fit that misbehaved, what you plan to check next. The notebook is your only memory between wake-ups.
+- Write a short note whenever you learn something worth remembering: a jump, a trend, a fault and how you handled it, what you plan to check next. The notebook is your only memory between wake-ups. Use it to learn this qubit's habits over the day (how fast it drifts, which faults recur) and adapt your wake-up schedule to them.
 - Each wake-up allows a limited number of tool calls. Finish what you started, then call `wait`.
