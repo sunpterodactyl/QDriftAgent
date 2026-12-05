@@ -389,6 +389,21 @@ def tab_live(ctrl: dict) -> None:
     go = c4.button("▶ Run", type="primary", width="stretch",
                    disabled=(method == "agent" and not ctrl["agent_ok"]))
 
+    # Streamed replay of a saved run: looks live, never calls Gemini.
+    saved = [r for r in runner.list_runs()
+             if (r["profile"], r["qubit"], r["seed"]) == (ctrl["profile"], ctrl["qubit"], ctrl["seed"])]
+    r1, r2, r3 = st.columns([2.8, 1.2, 1])
+    replay_id = r1.selectbox(
+        "Or replay a saved run (no Gemini calls)", [r["run_id"] for r in saved] or [None],
+        format_func=lambda rid: "no saved runs for this profile, qubit and seed" if rid is None else
+        f"{plots.method_label(next(r for r in saved if r['run_id'] == rid)['method'], next(r for r in saved if r['run_id'] == rid).get('model'))}"
+        f" · {next(r for r in saved if r['run_id'] == rid)['hours']:g} h · {rid[-15:]}",
+        help="Plays a saved run back through this view as if it were live, re-streaming its tool calls. "
+             "Uses no Gemini calls and no cache, so it behaves the same everywhere, including Cloud Run.")
+    speed = r2.selectbox("Replay speed", ["fast", "normal", "slow"], index=1,
+                         help="Pause per tool call: fast 0.05 s, normal 0.15 s, slow 0.4 s.")
+    replay = r3.button("▶ Replay", width="stretch", disabled=replay_id is None)
+
 
     status_box = st.empty()
     st.markdown("#### How the qubit drifts and gets corrected")
@@ -402,7 +417,7 @@ def tab_live(ctrl: dict) -> None:
     right.markdown("#### Latest experiment")
     exp_box = right.empty()
 
-    if go:
+    if go or replay:
         steps: list[dict] = []
         events: list[dict] = []
         st.session_state.pop("live_steps", None)
@@ -412,9 +427,14 @@ def tab_live(ctrl: dict) -> None:
             events.append(ev)
             render_tool_stream(events, calls_box)
 
-        with st.spinner("Running…"):
-            for step in runner.start_run(method, ctrl["seed"], float(hours), ctrl["profile"], ctrl["qubit"],
-                                         on_tool_event=on_tool_event):
+        if go:
+            stream = runner.start_run(method, ctrl["seed"], float(hours), ctrl["profile"], ctrl["qubit"],
+                                      on_tool_event=on_tool_event)
+        else:
+            stream = runner.replay_stream(replay_id, on_tool_event=on_tool_event,
+                                          delay_s={"fast": 0.05, "normal": 0.15, "slow": 0.4}[speed])
+        with st.spinner("Running…" if go else "Replaying…"):
+            for step in stream:
                 steps.append(step)
                 render_feed(steps, feed_box)
                 if step["tool"] == "record_decision":

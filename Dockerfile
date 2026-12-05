@@ -15,6 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
     MPLBACKEND=Agg \
     MPLCONFIGDIR=/tmp/matplotlib \
     PORT=8080
@@ -39,10 +40,6 @@ USER app
 
 EXPOSE 8080
 
-# Shell form so $PORT (set by Cloud Run) is expanded.
-CMD streamlit run app/app.py \
-    --server.port=${PORT} \
-    --server.address=0.0.0.0 \
-    --server.headless=true \
-    --server.fileWatcherType=none \
-    --browser.gatherUsageStats=false
+# JSON form with `exec`: $PORT (set by Cloud Run) is expanded by sh, and exec
+# makes Streamlit PID 1 so it receives SIGTERM and shuts down cleanly.
+CMD ["sh", "-c", "exec streamlit run app/app.py --server.port=${PORT} --server.address=0.0.0.0 --server.headless=true --server.fileWatcherType=none --browser.gatherUsageStats=false"]

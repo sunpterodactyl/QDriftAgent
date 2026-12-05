@@ -133,6 +133,38 @@ def replay_run(run_id: str) -> Iterator[dict]:
     yield from memory.load_run(run_id)
 
 
+def replay_stream(run_id: str, on_tool_event=None, delay_s: float = 0.15) -> Iterator[dict]:
+    """Play a saved run back as if live: no Gemini, no cache, same on any machine.
+
+    Each saved tool call is re-published on an event bus (started, a short
+    pause, finished) before its Step is yielded, so the live view streams it
+    exactly like a new run.
+    """
+    import time
+
+    from tools import brief
+
+    bus = EventBus()
+    if on_tool_event is not None:
+        bus.subscribe(on_tool_event)
+    prev_t = 0.0
+    for s in memory.load_run(run_id):
+        if s.get("tool") not in ("start", "error"):
+            rs = s.get("result_summary") or {}
+            base = {"run_id": s.get("run_id"), "method": s.get("method"), "sim_time": round(prev_t, 4),
+                    "tool": s["tool"], "args": s.get("args", {}), "reason": s.get("reason", ""), "replay": True}
+            t0 = time.time()
+            bus.tool_started(base)
+            time.sleep(delay_s)
+            try:
+                summary = brief(s["tool"], rs)
+            except (KeyError, TypeError, ValueError):
+                summary = "done"
+            bus.tool_finished(base, "error" not in rs, summary, t0)
+        prev_t = s.get("sim_time", prev_t)
+        yield s
+
+
 def load_steps(run_id: str) -> list[dict]:
     return memory.load_run(run_id)
 

@@ -224,3 +224,14 @@ def test_bus_payloads_have_no_emoji():
                       on_tool_event=events.append)
     assert events and not any(emoji.search(str(e)) for e in events)
     assert all(str(e.get("summary", "")).isascii() for e in events)
+
+
+def test_replay_stream_republishes_saved_calls_without_gemini(monkeypatch):
+    monkeypatch.setattr(agent, "_client", lambda: (_ for _ in ()).throw(AssertionError("Gemini called")))
+    steps = runner.run_to_end("threshold", 3, 2.0)
+    events = []
+    replayed = list(runner.replay_stream(steps[0]["run_id"], on_tool_event=events.append, delay_s=0))
+    assert replayed == steps
+    calls = [s for s in steps if s["tool"] != "start"]
+    assert len(events) == 2 * len(calls) and all(e.get("replay") for e in events)
+    assert [e["tool"] for e in events[::2]] == [s["tool"] for s in calls]

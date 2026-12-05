@@ -123,7 +123,8 @@ python app/runner.py run --method agent --seed 1 --hours 12 -v    # run the Gemi
 The faults demo run (Gemini agent, `superconducting_faults.yaml`, seed 1, Q0, 14 h) is committed with its cached responses, so it can be shown two ways at no API cost:
 
 - **Replay:** open it from **Past sessions** in the sidebar. Everything appears at once.
-- **Live re-run:** start the app with `AGENT_CACHE_ONLY=1 streamlit run app/app.py`, pick those exact settings in Live run, and press **Run**. Tool calls stream in as if live, served from the cache. Cache-only mode never calls Gemini: any request that isn't cached stops the run with a message instead.
+- **Streamed replay (recommended):** in Live run, pick the run under "Or replay a saved run" and press **▶ Replay**. It plays back through the live view, re-streaming every tool call, with no Gemini calls and no cache. It behaves the same everywhere, including Cloud Run.
+- **Live re-run from cache:** start the app with `AGENT_CACHE_ONLY=1 streamlit run app/app.py`, pick those exact settings and press **Run**. This only works on the machine type that recorded the run (here, an Apple Silicon Mac): fit results differ in the last few digits between CPU types, which changes later requests. Cache-only mode never calls Gemini; an uncached request stops the run with a message.
 
 ### Evaluation
 
@@ -172,9 +173,11 @@ The suite covers the following, and never calls Gemini:
 The image is `python:3.12-slim`. Streamlit listens on `$PORT` (Cloud Run sets it to 8080) and runs as a non-root user. `.dockerignore` keeps `.env`, `.venv` and the tests out of the image.
 
 ```bash
-# local (use --platform on Apple Silicon: Cloud Run is amd64)
-docker build --platform linux/amd64 -t keep-calibrated .
-docker run --rm -p 8080:8080 --env-file .env keep-calibrated   # http://localhost:8080
+# local test (native build: fast on Apple Silicon)
+docker build -t keep-calibrated:local .
+docker run --rm -p 8080:8080 -e AGENT_CACHE_ONLY=1 keep-calibrated:local   # http://localhost:8080
+# (Cloud Run is linux/amd64; `gcloud run deploy --source .` builds that remotely on Cloud Build,
+#  so you never need the slow emulated `--platform linux/amd64` build locally)
 
 # deploy
 gcloud run deploy keep-calibrated --source . --region asia-southeast1 \
