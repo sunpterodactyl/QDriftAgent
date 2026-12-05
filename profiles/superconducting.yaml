@@ -1,0 +1,74 @@
+# Superconducting transmon profile for the digital twin.
+#
+# Everything under `truth` is HIDDEN: only twin.py (and score.py) may read it.
+# Everything else describes the instrument, costs and noise, which a real
+# experimenter would know.
+#
+# Units: frequency GHz (MHz where named), time us for qubit physics,
+# hours for the simulated clock, minutes for experiment cost.
+
+name: superconducting_transmon
+
+truth:
+  f_q_ghz: 5.1000          # true qubit frequency at t = 0
+  pi_amp: 0.500            # true pi-pulse amplitude at t = 0 (arb. units)
+  t1_us: 60.0              # energy relaxation
+  t2_us: 35.0              # Ramsey dephasing (capped at 2*T1)
+
+# Calibration the lab starts the day with (slightly off, like a real morning).
+initial_params:
+  freq_ghz: 5.1003
+  pi_amp: 0.510
+
+pulse:
+  pi_pulse_ns: 100.0       # fixed pulse length; amplitude sets the rotation
+  spec_hwhm_mhz: 0.6       # (power-broadened) spectroscopy half-width
+  spec_contrast: 0.55      # peak excited population in spectroscopy
+
+drift:
+  grid_minutes: 1.0                 # truth is generated on this fixed grid
+  freq_walk_mhz_per_sqrt_h: 0.18    # random walk on f_q
+  amp_creep_frac_per_h: 0.0025      # slow systematic creep of the pi amplitude
+  amp_walk_frac_per_sqrt_h: 0.002   # small random walk on the pi amplitude
+  max_hours: 168                    # horizon the twin pre-generates events for
+
+events:
+  freq_jump:
+    rate_per_h: 0.04       # ~1 per day (Poisson)
+    min_mhz: 1.0
+    max_mhz: 3.0           # sign is random
+  t1_drop:
+    rate_per_h: 0.03
+    factor: 0.15           # T1 multiplied by this during the drop
+    min_hours: 1.0
+    max_hours: 4.0
+  # Guarantee at least one frequency jump in [min_hour, max_hour] so every
+  # seed has a demo moment. Set to null to disable.
+  forced_freq_jump:
+    min_hour: 3.0
+    max_hour: 9.0
+
+readout:
+  shots: 400               # shots per sweep point
+  quick_check_shots: 1000
+  p1_given_0: 0.02         # SPAM: read 1 when in |0>
+  p0_given_1: 0.05         # SPAM: read 0 when in |1>
+
+# Simulated wall-clock cost of experiments (minutes).
+cost:
+  setup_min: 0.5
+  per_point_min:
+    spectroscopy: 0.10
+    rabi: 0.08
+    ramsey: 0.12
+  quick_check_min: 0.3
+
+limits:
+  min_points: 5
+  max_points: 401
+  max_rabi_amp: 2.0
+  max_ramsey_wait_us: 200.0
+  spec_window_ghz: [4.5, 5.7]
+
+spec:
+  fidelity_threshold: 0.95  # in-spec if true pi-pulse fidelity >= this
