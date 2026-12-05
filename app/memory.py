@@ -176,3 +176,30 @@ def list_chats(runs_dir: Path | None = None) -> list[dict]:
         out.append({k: c.get(k) for k in ("id", "title", "run_id", "created", "updated")}
                    | {"n_messages": len(c.get("messages", []))})
     return sorted(out, key=lambda c: c["updated"] or 0, reverse=True)
+
+
+# --------------------------------------------------------------------------
+# Decisions and predictions (computed from public steps only; no truth)
+# --------------------------------------------------------------------------
+
+
+def decisions(steps: list[dict]) -> list[dict]:
+    """record_decision steps, each with the outcome of its prediction.
+
+    A prediction "the next quick_check reads at least X" is checked against the
+    first quick_check after the decision (outcome None while still pending).
+    """
+    out = []
+    for i, s in enumerate(steps):
+        if s.get("tool") != "record_decision" or "error" in (s.get("result_summary") or {}):
+            continue
+        d = {"sim_time": s["sim_time"], **s["args"], "thoughts": s.get("thoughts", ""),
+             "checked_p1": None, "checked_at": None, "prediction_hit": None}
+        if "expect_p1_min" in d:
+            nxt = next((x for x in steps[i + 1:] if x.get("tool") == "quick_check"
+                        and "p1" in (x.get("result_summary") or {})), None)
+            if nxt:
+                p1 = nxt["result_summary"]["p1"]
+                d.update(checked_p1=p1, checked_at=nxt["sim_time"], prediction_hit=p1 >= d["expect_p1_min"])
+        out.append(d)
+    return out

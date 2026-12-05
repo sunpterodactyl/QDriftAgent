@@ -28,13 +28,30 @@ import score
 
 RESULTS_CSV = memory.RUNS_DIR / "results.csv"
 CHART_PNG = memory.RUNS_DIR / "eval_chart.png"
+DEFAULT_PROFILE_NAME, DEFAULT_QUBIT = "superconducting.yaml", "Q0"
+
+
+def results_path(profile: str = DEFAULT_PROFILE_NAME, qubit: str = DEFAULT_QUBIT) -> Path:
+    """results.csv for the default scenario, results_<profile>_<qubit>.csv otherwise.
+
+    Each scenario keeps its own file, so results for one profile or qubit are
+    never shown for another.
+    """
+    if (profile, qubit) == (DEFAULT_PROFILE_NAME, DEFAULT_QUBIT):
+        return RESULTS_CSV
+    return memory.RUNS_DIR / f"results_{Path(profile).stem}_{qubit}.csv"
+
+
+def chart_path(results: Path) -> Path:
+    return results.with_name(results.name.replace("results", "eval_chart").replace(".csv", ".png"))
 DEFAULT_METHODS = ["agent", "fixed_schedule", "threshold"]
 DEFAULT_SEEDS = [1, 2, 3]
 
 COLUMNS = ["method", "model", "seed", "hours", "profile", "qubit", "run_id",
            "in_spec_pct", "overhead_pct", "freq_error_mhz", "mean_recovery_h",
            "n_events_broke_spec", "n_unrecovered", "n_experiments",
-           "model_calls", "prompt_tokens", "output_tokens", "wall_s"]
+           "model_calls", "prompt_tokens", "output_tokens", "wasted_recal_min",
+           "detection_rate", "diagnosis_accuracy", "mean_detection_latency_h", "prediction_hit_rate", "wall_s"]
 
 
 def _complete(steps: list[dict], hours: float) -> bool:
@@ -76,6 +93,9 @@ def run_one(method: str, seed: int, hours: float, profile: str, qubit: str,
         "n_events_broke_spec": len(rec), "n_unrecovered": sum(not r["recovered"] for r in rec),
         "n_experiments": sc["n_experiments"], "model_calls": sc["model_calls"],
         "prompt_tokens": sc["prompt_tokens"], "output_tokens": sc["output_tokens"],
+        "wasted_recal_min": round(sc["wasted_recal_min"], 2),
+        **{k: ("" if not sc["diagnosis"] or sc["diagnosis"][k] is None else round(sc["diagnosis"][k], 3))
+           for k in ("detection_rate", "diagnosis_accuracy", "mean_detection_latency_h", "prediction_hit_rate")},
         "wall_s": 0.0 if reused else round(time.time() - t0, 1),
         "_reused": reused,
     }
@@ -137,7 +157,9 @@ def summarise(rows: list[dict]) -> list[dict]:
             v = [r[k] for r in rs if r[k] is not None]
             return (float(np.mean(v)), float(np.std(v))) if v else (None, None)
         ins, ovh, ferr, rec = stat("in_spec_pct"), stat("overhead_pct"), stat("freq_error_mhz"), stat("mean_recovery_h")
-        out.append({"method": m, "model": rs[0].get("model") or "", "runs": len(rs),
+        diag = {k: stat(k)[0] for k in ("detection_rate", "diagnosis_accuracy", "mean_detection_latency_h",
+                                        "prediction_hit_rate", "wasted_recal_min")}
+        out.append({"method": m, "model": rs[0].get("model") or "", "runs": len(rs), **diag,
                     "in_spec_mean": ins[0], "in_spec_std": ins[1],
                     "overhead_mean": ovh[0], "overhead_std": ovh[1],
                     "freq_error_mhz_mean": ferr[0], "recovery_h_mean": rec[0],
@@ -169,7 +191,8 @@ def print_status() -> None:
         else:
             state = "running" if age < 180 else "stalled? (no write for 3+ min)"
         print(f"{r['run_id'][:51]:<52}{t:>7.1f} / {hours:<5g} h  {age:>8.0f} s  {state}")
-    print("results.csv:", "written" if RESULTS_CSV.exists() else "not yet (written when the whole grid finishes)")
+    files = sorted(p.name for p in memory.RUNS_DIR.glob("results*.csv"))
+    print("results files:", ", ".join(files) if files else "none yet (written when a grid finishes)")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -182,7 +205,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--qubit", default="Q0")
     ap.add_argument("--workers", type=int, default=1, help="parallel runs (useful for agent runs)")
     ap.add_argument("--fresh", action="store_true", help="ignore matching saved runs")
-    ap.add_argument("--out", default=str(RESULTS_CSV))
+    ap.add_argument("--out", default=None, help="results file (default: one per profile/qubit)")
     args = ap.parse_args(argv)
     if args.status:
         print_status()
@@ -196,12 +219,12 @@ def main(argv: list[str] | None = None) -> None:
     print(f"grid: {args.methods} x seeds {args.seeds} x {args.hours:g} h on {args.profile}/{args.qubit}")
     rows = run_grid(args.methods, args.seeds, args.hours, args.profile, args.qubit,
                     args.workers, args.fresh)
-    out = write_results(rows, Path(args.out))
+    out = write_results(rows, Path(args.out) if args.out else results_path(args.profile, args.qubit))
     print(f"wrote {out}")
 
     import plots
 
-    chart = Path(args.out).with_name(CHART_PNG.name)
+    chart = chart_path(out)
     plots.plot_eval(rows).savefig(chart, dpi=150)
     print(f"wrote {chart}\n")
     print(f"{'method':<16}{'in spec %':>14}{'overhead %':>14}{'freq err MHz':>14}{'recovery h':>12}{'calls':>8}")

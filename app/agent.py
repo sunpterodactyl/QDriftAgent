@@ -26,7 +26,7 @@ import cache
 from tools import TOOL_SCHEMAS, Context, act
 
 ROOT = Path(__file__).resolve().parent.parent
-STEP_CAP = 8                    # tool calls per episode
+STEP_CAP = 10                   # tool calls per episode (record_decision uses one)
 CAP_WAIT_H = 1.0                # harness wait when the cap is hit
 MAX_RETRIES = 4
 REQUEST_TIMEOUT_S = float(os.environ.get("GEMINI_TIMEOUT_S", "90"))  # per request
@@ -85,6 +85,7 @@ class ModelTurn:
     text: str
     usage: dict
     content: Any                                  # raw content to append to history
+    thoughts: str = ""                            # Gemini's thought summary for this turn
 
 
 class Model(Protocol):
@@ -139,6 +140,8 @@ def call_model(contents: list, tools: list[dict] | None, system: str | None = No
     config = types.GenerateContentConfig(
         system_instruction=system, tools=tool_objs, temperature=0.0,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        # Thought summaries: the agent's reasoning, shown as the decision stream.
+        thinking_config=types.ThinkingConfig(include_thoughts=True),
     )
 
     def real_call():
@@ -161,7 +164,8 @@ def call_model(contents: list, tools: list[dict] | None, system: str | None = No
         # Response headers are not needed to replay and need not ship in the image.
         return real_call().model_dump(mode="json", exclude_none=True, exclude={"sdk_http_response"})
 
-    raw, hit = cache.cached_call(real_call_for_cache, model, contents, tools, extra=system)
+    raw, hit = cache.cached_call(real_call_for_cache, model, contents, tools,
+                                 extra={"system": system, "thoughts": True})
     return types.GenerateContentResponse.model_validate_json(json.dumps(raw)), hit
 
 
@@ -173,18 +177,20 @@ class GeminiModel:
         resp, hit = call_model(contents, tools, system, self.model)
         cand = resp.candidates[0] if resp.candidates else None
         content = cand.content if cand else None
-        calls, texts = [], []
+        calls, texts, thoughts = [], [], []
         for part in (content.parts or []) if content else []:
             if part.function_call:
                 calls.append((part.function_call.name, dict(part.function_call.args or {}),
                               part.function_call.id))
-            elif part.text and not part.thought:
+            elif part.text and part.thought:
+                thoughts.append(part.text.strip())
+            elif part.text:
                 texts.append(part.text)
         um = resp.usage_metadata
         usage = {"calls": 1, "cache_hit": hit,
                  "prompt_tokens": (um.prompt_token_count or 0) if um else 0,
                  "output_tokens": ((um.candidates_token_count or 0) + (um.thoughts_token_count or 0)) if um else 0}
-        return ModelTurn(calls, "".join(texts).strip(), usage, content)
+        return ModelTurn(calls, "".join(texts).strip(), usage, content, "\n\n".join(thoughts))
 
     def user_content(self, text: str):
         from google.genai import types
@@ -217,6 +223,20 @@ def _fmt(x: float, nd: int = 4) -> str:
     return f"{x:.{nd}f}"
 
 
+def _describe_decision(d: dict | None) -> str:
+    """Last decision and whether its prediction came true (computed by code)."""
+    if not d:
+        return "(none yet)"
+    out = f"t={d['sim_time']:.2f} h: hypothesis '{d['hypothesis']}' (confidence {d['confidence']:.2f}); plan: {d['plan']}"
+    if "expect_p1_min" in d:
+        out += f"; you predicted the next quick_check >= {d['expect_p1_min']:.3f}: "
+        if d["prediction_hit"] is None:
+            out += "not checked yet"
+        else:
+            out += f"it read {d['checked_p1']:.3f} -> {'CORRECT' if d['prediction_hit'] else 'WRONG'}"
+    return out
+
+
 def build_digest(ctx: Context, wake: int = 0) -> str:
     """Short wake-up message: clock, params, instrument facts, notebook, recent results."""
     tw = ctx.twin
@@ -228,6 +248,10 @@ def build_digest(ctx: Context, wake: int = 0) -> str:
     now = tw.now()
     meas_min = tw.measure_hours * 60
     p = tw.params()
+    from memory import decisions as _decisions
+
+    decs = _decisions(ctx.log.steps)
+    last_dec = decs[-1] if decs else None
     recent = []
     for s in ctx.log.last(8):
         if s.get("tool") == "start":
@@ -239,7 +263,8 @@ def build_digest(ctx: Context, wake: int = 0) -> str:
     return "\n".join([
         f"# Wake-up {wake}",
         f"Clock: t = {now:.2f} h of {ctx.hours:g} h ({ctx.remaining_h:.2f} h left).",
-        f"Current calibration: frequency = {p['freq_ghz']:.6f} GHz, pi_amp = {_fmt(p['pi_amp'])}.",
+        f"Current calibration: frequency = {p['freq_ghz']:.6f} GHz, pi_amp = {_fmt(p['pi_amp'])}, "
+        f"flux offset = {p.get('flux_mhz', 0.0):+.2f} MHz.",
         f"Measuring so far: {meas_min:.1f} min ({100 * tw.measure_hours / now if now else 0:.1f}% of elapsed time).",
         "",
         "## Instrument facts",
@@ -252,7 +277,11 @@ def build_digest(ctx: Context, wake: int = 0) -> str:
         f"{lim['spec_window_ghz']} GHz, max amplitude {lim['max_rabi_amp']}, max Ramsey wait "
         f"{lim['max_ramsey_wait_us']} us.",
         f"- Cost (min): setup {inst['cost']['setup_min']} + per point {inst['cost']['per_point_min']}; "
-        f"quick_check {inst['cost']['quick_check_min']}.",
+        f"quick_check {inst['cost']['quick_check_min']}; readout_check {inst['cost']['readout_check_min']}.",
+        f"- Flux bias: within +/-{lim['max_flux_mhz']} MHz; {inst['flux']['note']}.",
+        "",
+        "## Your last decision",
+        _describe_decision(last_dec),
         "",
         "## Notebook",
         ctx.notebook.as_text(),
@@ -277,6 +306,7 @@ def run_episode(ctx: Context, model: Model, wake: int = 0) -> Iterator[dict]:
         return out
 
     nudges = 0
+    pending_thoughts = ""
     while used < STEP_CAP and not ctx.done:
         turn = model.generate(SYSTEM_RUN.format(procedures=procedures_text()), contents, TOOL_SCHEMAS)
         usage = merge(turn.usage)
@@ -286,6 +316,7 @@ def run_episode(ctx: Context, model: Model, wake: int = 0) -> Iterator[dict]:
         if not turn.calls:
             nudges += 1
             pending = usage
+            pending_thoughts += (turn.thoughts + "\n\n") if turn.thoughts else ""
             if nudges > 2:
                 break
             contents.append(model.user_content(
@@ -298,7 +329,10 @@ def run_episode(ctx: Context, model: Model, wake: int = 0) -> Iterator[dict]:
                 responses.append((name, handle_bad_call("step cap reached for this wake-up"), call_id))
                 continue
             reason = str(args.get("reason", "")).strip()
-            result = yield from act(ctx, name, args, reason, model_usage=usage if i == 0 else None)
+            result = yield from act(ctx, name, args, reason, model_usage=usage if i == 0 else None,
+                                    thoughts=(pending_thoughts + turn.thoughts).strip() if i == 0 else "")
+            if i == 0:
+                pending_thoughts = ""
             used += 1
             responses.append((name, handle_bad_call(result["error"]) if "error" in result else result, call_id))
             if name == "wait" and "error" not in result:

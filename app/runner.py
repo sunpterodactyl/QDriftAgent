@@ -27,6 +27,7 @@ import baselines
 import fitting
 import memory
 import score
+from bus import EventBus
 from tools import Context, make_step
 from twin import DEFAULT_PROFILE, device_layout, load_profile, make_twin, qubit_ids
 
@@ -77,11 +78,13 @@ def agent_available() -> tuple[bool, str]:
 
 def start_run(method: str, seed: int, hours: float, profile: str | None = None,
               qubit: str | None = None, persist: bool = True, model=None,
-              **policy_kwargs) -> Iterator[dict]:
+              on_tool_event=None, **policy_kwargs) -> Iterator[dict]:
     """Run a policy live. Yields each Step (with truth_at_step) as it happens.
 
     Steps are appended to runs/<run_id>.jsonl as they are produced. If the
     model fails mid-run, an `error` step is yielded and the run stops.
+    `on_tool_event(event)` is subscribed to the run's event bus and receives
+    each tool call as it starts and finishes (see bus.py).
     """
     if method not in POLICIES:
         raise ValueError(f"unknown method {method!r}; choose from {list(POLICIES)}")
@@ -93,7 +96,9 @@ def start_run(method: str, seed: int, hours: float, profile: str | None = None,
     run_id = memory.new_run_id(method if not model_id else f"agent-{model_id}", seed, hours, twin.qubit)
     log = memory.RunLog(run_id, method, seed, persist=persist)
     ctx = Context(twin=twin, log=log, notebook=memory.Notebook(), run_id=run_id,
-                  method=method, seed=int(seed), hours=float(hours))
+                  method=method, seed=int(seed), hours=float(hours), bus=EventBus())
+    if on_tool_event is not None:
+        ctx.bus.subscribe(on_tool_event)
 
     def emit(step: dict) -> dict:
         step["truth_at_step"] = score.annotate(twin)
@@ -163,6 +168,24 @@ def live_timeline(steps: list[dict]) -> dict:
     return score.timeline(steps, until=steps[-1]["sim_time"])
 
 
+def decisions_of(steps: list[dict]) -> list[dict]:
+    """The agent's record_decision cards with prediction outcomes (no truth)."""
+    return memory.decisions(steps)
+
+
+def thoughts_before(steps: list[dict], step: dict) -> str:
+    """Gemini's thought summary for the model turn that produced `step`."""
+    idx = next((i for i, s in enumerate(steps) if s is step), None)
+    if idx is None:
+        return step.get("thoughts", "")
+    for s in reversed(steps[: idx + 1]):
+        if s.get("thoughts"):
+            return s["thoughts"]
+        if s.get("tool") == "wait" and s is not step:
+            break
+    return ""
+
+
 def notebook_of(steps: list[dict]) -> list[dict]:
     return memory.Notebook.from_steps(steps).read()
 
@@ -172,12 +195,14 @@ def notebook_of(steps: list[dict]) -> list[dict]:
 # --------------------------------------------------------------------------
 
 
-def eval_results() -> dict:
-    """Rows of runs/results.csv and the per-method summary ({} rows if not run yet)."""
+def eval_results(profile: str = "superconducting.yaml", qubit: str = "Q0") -> dict:
+    """Evaluation rows and per-method summary for one scenario (profile + qubit)."""
     import eval as ev  # local import: eval.py imports this module
 
-    rows = ev.read_results()
-    return {"rows": rows, "summary": ev.summarise(rows) if rows else [], "path": str(ev.RESULTS_CSV)}
+    path = ev.results_path(profile, qubit)
+    rows = [r for r in ev.read_results(path) if (r["profile"], r["qubit"]) == (profile, qubit)]
+    return {"rows": rows, "summary": ev.summarise(rows) if rows else [],
+            "path": str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)}
 
 
 def _variant(r: dict) -> str:

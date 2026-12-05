@@ -11,6 +11,22 @@ Metric definitions (fixed in advance, see AGENT.md):
   overhead %       share of time spent measuring
   recovery (h)     event onset -> back in spec (only events that broke spec)
   freq error MHz   mean |estimate - true f_q|
+  wasted recal min minutes of sweeps (spectroscopy/Rabi/Ramsey) started while the
+                   qubit was already in spec (e.g. chasing a readout false alarm)
+
+Diagnosis metrics (agent only; from record_decision steps). Fixed before any
+run on the faults profile:
+  An event counts if it is observable: freq_jump, noise_burst, readout_drift or
+  tls_defect (t1_drop barely moves fidelity and is excluded), and the policy
+  measured something during [onset, onset + max(duration, 2 h)].
+  Window for judging the agent: [onset, onset + duration + 2 h].
+  detected   any non-"healthy" hypothesis recorded in the window
+  latency    hours from onset to that first non-healthy hypothesis
+  correct    the LAST non-healthy hypothesis in the window matches the event:
+             freq_jump -> frequency_jump, noise_burst -> transient_noise,
+             readout_drift -> readout_degradation, tls_defect -> tls_defect
+  prediction hit rate: share of decisions with expect_p1_min whose next
+             quick_check read at least that value
 """
 
 from __future__ import annotations
@@ -19,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-from twin import DEFAULT_PROFILE, Twin, load_profile, make_twin
+from twin import DEFAULT_PROFILE, Event, Twin, load_profile, make_twin
 
 PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
 GRID_MIN = 5.0  # evaluation grid (minutes)
@@ -31,7 +47,8 @@ def annotate(twin: Twin) -> dict:
     fid = twin.fidelity_now()
     thr = twin.profile["spec"]["fidelity_threshold"]
     return {"f_q_ghz": tr["f_q_ghz"], "pi_amp": tr["pi_amp"], "t1_us": tr["t1_us"],
-            "t2_us": tr["t2_us"], "fidelity": fid, "in_spec": fid >= thr}
+            "t2_us": tr["t2_us"], "fidelity": fid, "in_spec": fid >= thr,
+            "active_events": [e["kind"] for e in twin.events() if Event(**e).active(twin.now())]}
 
 
 def _start(steps: list[dict]) -> dict:
@@ -65,13 +82,15 @@ def timeline(steps: list[dict], grid_min: float = GRID_MIN, until: float | None 
     for t in t_grid:
         i = int(np.searchsorted(ts, t, side="right")) - 1
         p = changes[max(i, 0)][1]
-        tr = twin.truth_at(float(t))
+        flux = p.get("flux_mhz", 0.0)
+        tr = twin.truth_at(float(t), flux)
+        f_s, _ = max(tr["states"], key=lambda st: st[1])   # most qubit-like state
         rows["t"].append(float(t))
-        rows["f_true"].append(tr["f_q_ghz"])
+        rows["f_true"].append(f_s)
         rows["f_est"].append(p["freq_ghz"])
         rows["amp_true"].append(tr["pi_amp"])
         rows["amp_est"].append(p["pi_amp"])
-        rows["fidelity"].append(twin.fidelity_at(float(t), p["freq_ghz"], p["pi_amp"]))
+        rows["fidelity"].append(twin.fidelity_at(float(t), p["freq_ghz"], p["pi_amp"], flux))
     return {**rows, "events": [e for e in twin.events() if e["t"] <= hours],
             "threshold": twin.profile["spec"]["fidelity_threshold"],
             "f_ref_ghz": twin.profile["truth"]["f_q_ghz"]}
@@ -121,11 +140,68 @@ def freq_error(steps: list[dict], tl: dict | None = None) -> float:
     return float(np.mean(np.abs(np.asarray(tl["f_est"]) - np.asarray(tl["f_true"]))) * 1e3)
 
 
+EVENT_HYPOTHESIS = {"freq_jump": "frequency_jump", "noise_burst": "transient_noise",
+                    "readout_drift": "readout_degradation", "tls_defect": "tls_defect"}
+SWEEP_TOOLS = ("run_spectroscopy", "run_rabi", "run_ramsey")
+MEASURE_TOOLS = SWEEP_TOOLS + ("quick_check", "readout_check")
+
+
+def wasted_recal_minutes(steps: list[dict]) -> float:
+    """Sweep minutes started while the true fidelity was already in spec."""
+    twin = _twin_for(steps)
+    thr = twin.profile["spec"]["fidelity_threshold"]
+    total = 0.0
+    for s in steps:
+        rs = s.get("result_summary") or {}
+        if s.get("tool") not in SWEEP_TOOLS or "error" in rs:
+            continue
+        p = s["current_params"]
+        if twin.fidelity_at(rs["sim_time"], p["freq_ghz"], p["pi_amp"], p.get("flux_mhz", 0.0)) >= thr:
+            total += rs.get("cost_min", 0.0)
+    return total
+
+
+def diagnosis(steps: list[dict]) -> dict:
+    """How well the agent's recorded hypotheses matched the hidden events."""
+    from memory import decisions
+
+    decs = decisions(steps)
+    horizon = _horizon(steps)
+    twin = _twin_for(steps)
+    measured_at = [s["sim_time"] for s in steps if s.get("tool") in MEASURE_TOOLS]
+    rows = []
+    for e in twin.events():
+        if e["kind"] not in EVENT_HYPOTHESIS or e["t"] > horizon:
+            continue
+        seen_end = e["t"] + max(e["duration_h"], 2.0)
+        if not any(e["t"] <= t <= seen_end for t in measured_at):
+            continue                                      # nobody looked: not observable
+        end = e["t"] + e["duration_h"] + 2.0
+        hyps = [d for d in decs if e["t"] <= d["sim_time"] <= end and d["hypothesis"] != "healthy"]
+        rows.append({"kind": e["kind"], "t": e["t"], "detected": bool(hyps),
+                     "latency_h": (hyps[0]["sim_time"] - e["t"]) if hyps else None,
+                     "final_hypothesis": hyps[-1]["hypothesis"] if hyps else None,
+                     "correct": bool(hyps) and hyps[-1]["hypothesis"] == EVENT_HYPOTHESIS[e["kind"]]})
+    preds = [d for d in decs if d["prediction_hit"] is not None]
+    lat = [r["latency_h"] for r in rows if r["latency_h"] is not None]
+    return {
+        "events": rows, "n_decisions": len(decs),
+        "detection_rate": (sum(r["detected"] for r in rows) / len(rows)) if rows else None,
+        "diagnosis_accuracy": (sum(r["correct"] for r in rows) / len(rows)) if rows else None,
+        "mean_detection_latency_h": float(np.mean(lat)) if lat else None,
+        "prediction_hit_rate": (sum(d["prediction_hit"] for d in preds) / len(preds)) if preds else None,
+        "n_predictions_checked": len(preds),
+    }
+
+
 def score_run(steps: list[dict]) -> dict:
     tl = timeline(steps)
     rec = recovery_times(steps, tl=tl)
     usage = [s.get("model_usage") or {} for s in steps]
+    diag = diagnosis(steps) if any(s.get("tool") == "record_decision" for s in steps) else None
     return {
+        "wasted_recal_min": wasted_recal_minutes(steps),
+        "diagnosis": diag,
         "hours": _horizon(steps),
         "in_spec_pct": 100.0 * in_spec_fraction(steps, tl),
         "overhead_pct": 100.0 * overhead_fraction(steps),
