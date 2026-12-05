@@ -1,0 +1,44 @@
+# Five-qubit device built on the single-qubit profile.
+#
+# Each qubit is an independent twin (own drift, events and noise streams).
+# Couplers are layout only: two-qubit gates are a non-goal of this project.
+# Everything under `overrides` is merged over superconducting.yaml for that
+# qubit, and `truth` stays HIDDEN.
+
+extends: superconducting.yaml
+name: superconducting_5q
+
+device:
+  qubits:
+    - id: Q0
+      pos: [0, 0]
+    - id: Q1
+      pos: [1, 0]
+      overrides:
+        truth: {f_q_ghz: 5.2400, pi_amp: 0.470, t1_us: 75.0, t2_us: 40.0}
+        initial_params: {freq_ghz: 5.2402, pi_amp: 0.476}
+    - id: Q2
+      pos: [2, 0]
+      overrides:
+        truth: {f_q_ghz: 4.9800, pi_amp: 0.530, t1_us: 45.0, t2_us: 28.0}
+        initial_params: {freq_ghz: 4.9796, pi_amp: 0.538}
+        drift: {freq_walk_mhz_per_sqrt_h: 0.30}   # a noisier qubit
+    - id: Q3
+      pos: [0.5, 0.87]
+      overrides:
+        truth: {f_q_ghz: 5.3100, pi_amp: 0.490, t1_us: 55.0, t2_us: 30.0}
+        initial_params: {freq_ghz: 5.3104, pi_amp: 0.495}
+    - id: Q4
+      pos: [1.5, 0.87]
+      overrides:
+        truth: {f_q_ghz: 5.0500, pi_amp: 0.515, t1_us: 65.0, t2_us: 38.0}
+        initial_params: {freq_ghz: 5.0497, pi_amp: 0.520}
+        events: {t1_drop: {rate_per_h: 0.08}}       # TLS-prone
+  couplers:
+    - [Q0, Q1]
+    - [Q1, Q2]
+    - [Q0, Q3]
+    - [Q1, Q3]
+    - [Q1, Q4]
+    - [Q2, Q4]
+    - [Q3, Q4]

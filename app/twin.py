@@ -45,18 +45,78 @@ _REQUIRED_SECTIONS = (
 )
 
 
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else copy.deepcopy(v)
+    return out
+
+
 def load_profile(path: str | Path = DEFAULT_PROFILE) -> dict:
-    """Load and sanity-check a device profile YAML."""
+    """Load and sanity-check a device profile YAML.
+
+    A profile may say `extends: other.yaml` (relative to its own folder); it is
+    deep-merged over that base profile.
+    """
     path = Path(path)
     with path.open() as fh:
         profile = yaml.safe_load(fh)
     if not isinstance(profile, dict):
         raise ValueError(f"profile {path} is empty or not a mapping")
+    if "extends" in profile:
+        base = load_profile(path.parent / profile.pop("extends"))
+        base.pop("name", None)
+        profile = _deep_merge(base, profile)
     missing = [s for s in _REQUIRED_SECTIONS if s not in profile]
     if missing:
         raise ValueError(f"profile {path} is missing sections: {missing}")
     profile.setdefault("name", path.stem)
     return profile
+
+
+# --------------------------------------------------------------------------
+# Multi-qubit devices
+#
+# A profile may carry a `device` section listing qubits (id, pos, overrides)
+# and couplers. Each qubit is an independent Twin with its own RNG stream; the
+# couplers are layout only (two-qubit gates are a non-goal). A profile without
+# a `device` section is a single qubit called Q0.
+# --------------------------------------------------------------------------
+
+
+def qubit_ids(profile: dict) -> list[str]:
+    dev = profile.get("device") or {}
+    return [q["id"] for q in dev.get("qubits", [])] or ["Q0"]
+
+
+def device_layout(profile: dict) -> dict:
+    """Non-hidden layout: qubit ids, positions and couplers."""
+    dev = profile.get("device") or {}
+    qs = dev.get("qubits") or [{"id": "Q0", "pos": [0, 0]}]
+    return {"qubits": [{"id": q["id"], "pos": list(q.get("pos", [i, 0]))} for i, q in enumerate(qs)],
+            "couplers": [list(c) for c in dev.get("couplers", [])]}
+
+
+def qubit_profile(profile: dict, qubit: str | None = None) -> tuple[dict, int]:
+    """Single-qubit profile for `qubit` (overrides merged) and its stream index."""
+    ids = qubit_ids(profile)
+    qubit = qubit or ids[0]
+    if qubit not in ids:
+        raise ValueError(f"unknown qubit {qubit!r}; device has {ids}")
+    idx = ids.index(qubit)
+    dev = profile.get("device") or {}
+    over = dev["qubits"][idx].get("overrides", {}) if dev.get("qubits") else {}
+    merged = _deep_merge({k: v for k, v in profile.items() if k != "device"}, over)
+    merged["qubit"] = qubit
+    return merged, idx
+
+
+def make_twin(profile: dict | str | Path | None, seed: int, qubit: str | None = None) -> "Twin":
+    """Twin for one qubit of a (possibly multi-qubit) profile."""
+    if profile is None or isinstance(profile, (str, Path)):
+        profile = load_profile(profile or DEFAULT_PROFILE)
+    qp, idx = qubit_profile(profile, qubit)
+    return Twin(qp, seed, stream=idx)
 
 
 # --------------------------------------------------------------------------
@@ -149,13 +209,16 @@ class Twin:
     Hidden (twin/score/replay only): truth, fidelity_now, events, truth_at.
     """
 
-    def __init__(self, profile: dict | str | Path | None = None, seed: int = 0):
+    def __init__(self, profile: dict | str | Path | None = None, seed: int = 0, stream: int = 0):
         if profile is None or isinstance(profile, (str, Path)):
             profile = load_profile(profile or DEFAULT_PROFILE)
         self.profile = copy.deepcopy(profile)
         self.seed = int(seed)
+        self.qubit = self.profile.get("qubit", "Q0")
 
-        ss = np.random.SeedSequence(self.seed)
+        # Stream 0 keeps single-qubit runs identical to before; other qubits of
+        # a device get their own independent streams.
+        ss = np.random.SeedSequence(self.seed if stream == 0 else [self.seed, stream])
         drift_ss, event_ss, meas_ss = ss.spawn(3)
         self._drift_rng = np.random.default_rng(drift_ss)
         self._event_rng = np.random.default_rng(event_ss)
@@ -342,8 +405,12 @@ class Twin:
         return copy.deepcopy({
             "name": p.get("name"),
             "pulse": {"pi_pulse_ns": p["pulse"]["pi_pulse_ns"]},
+            # Readout errors are characterised separately in a real lab, so
+            # they count as known instrument facts, not hidden truth.
             "readout": {"shots": p["readout"]["shots"],
-                        "quick_check_shots": p["readout"]["quick_check_shots"]},
+                        "quick_check_shots": p["readout"]["quick_check_shots"],
+                        "p1_given_0": p["readout"]["p1_given_0"],
+                        "p0_given_1": p["readout"]["p0_given_1"]},
             "cost": p["cost"],
             "limits": p["limits"],
             "spec": p["spec"],
