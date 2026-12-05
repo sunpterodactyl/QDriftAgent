@@ -118,6 +118,13 @@ python app/runner.py run --method threshold --seed 1 --hours 48   # run + score 
 python app/runner.py run --method agent --seed 1 --hours 12 -v    # run the Gemini agent
 ```
 
+### Recording the demo without calling Gemini
+
+The faults demo run (Gemini agent, `superconducting_faults.yaml`, seed 1, Q0, 14 h) is committed with its cached responses, so it can be shown two ways at no API cost:
+
+- **Replay:** open it from **Past sessions** in the sidebar. Everything appears at once.
+- **Live re-run:** start the app with `AGENT_CACHE_ONLY=1 streamlit run app/app.py`, pick those exact settings in Live run, and press **Run**. Tool calls stream in as if live, served from the cache. Cache-only mode never calls Gemini: any request that isn't cached stops the run with a message instead.
+
 ### Evaluation
 
 ```bash

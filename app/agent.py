@@ -44,6 +44,11 @@ class AgentError(RuntimeError):
     """The model could not be reached or kept misbehaving."""
 
 
+def cache_only() -> bool:
+    """AGENT_CACHE_ONLY=1: replay from the cache only; never call Gemini."""
+    return os.environ.get("AGENT_CACHE_ONLY", "0") not in ("0", "false", "no", "")
+
+
 def model_name() -> str:
     return os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
 
@@ -145,6 +150,9 @@ def call_model(contents: list, tools: list[dict] | None, system: str | None = No
     )
 
     def real_call():
+        if cache_only():
+            raise AgentError("AGENT_CACHE_ONLY is set and this request is not in the cache, so Gemini was "
+                             "not called. Unset it to make live calls.")
         delay = 2.0
         for attempt in range(MAX_RETRIES):
             try:

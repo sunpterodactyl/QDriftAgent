@@ -35,7 +35,9 @@ def _read_file(path: Path) -> dict:
 def _write_file(path: Path, data: dict) -> None:
     import gzip
 
-    blob = json.dumps(data, sort_keys=True).encode()
+    # Keep key order exactly as received: the agent's digest quotes earlier tool
+    # arguments in that order, so reordering would change later request keys.
+    blob = json.dumps(data).encode()
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_bytes(gzip.compress(blob, mtime=0) if path.suffix == ".gz" else blob)
     tmp.replace(path)

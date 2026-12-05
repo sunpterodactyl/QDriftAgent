@@ -71,6 +71,8 @@ def agent_available() -> tuple[bool, str]:
     """Whether a Gemini key is configured (does not call the API)."""
     import os
 
+    if agent.cache_only():
+        return True, f"{agent.model_name()} (cache only: no live Gemini calls)"
     if (os.environ.get("GEMINI_API_KEY") or "").strip():
         return True, agent.model_name()
     return False, "GEMINI_API_KEY is not set"

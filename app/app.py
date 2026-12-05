@@ -381,8 +381,9 @@ def tab_live(ctrl: dict) -> None:
     labels = runner.METHOD_LABELS
     method = c1.selectbox("Policy", list(labels), format_func=labels.get,
                           help="The Gemini agent, or one of the two standard baselines it is benchmarked against.")
-    hours = c2.selectbox("Simulated hours", [3, 6, 12, 24, 48], index=2,
-                         help="Demo runs use 12 h; the evaluation grid uses 48 h.")
+    hours = c2.selectbox("Simulated hours", [3, 6, 12, 14, 24, 48], index=2,
+                         help="Demo runs use 12 h; the evaluation grid uses 48 h. The faults demo (agent, seed 1) "
+                              "is cached for 14 h, so it replays live without calling Gemini.")
     reveal = c3.toggle("Reveal truth", value=True,
                        help="Show the hidden true values in the charts. The policy never sees them either way.")
     go = c4.button("▶ Run", type="primary", width="stretch",

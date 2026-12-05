@@ -306,3 +306,13 @@ def test_cache_merges_other_process_entries(tmp_path, monkeypatch):
     cache._write_file(path, data)
     cache.put("k2", {"v": 2})
     assert set(cache._read_file(path)) == {"k1", "k2", "k_other"}
+
+
+def test_cache_only_never_calls_gemini(monkeypatch):
+    calls = []
+    monkeypatch.setattr(agent, "_client", lambda: calls.append(1))
+    monkeypatch.setenv("AGENT_CACHE_ONLY", "1")
+    monkeypatch.setenv("AGENT_CACHE", "1")
+    with pytest.raises(agent.AgentError, match="AGENT_CACHE_ONLY"):
+        agent.call_model(["a request nobody cached"], None, "sys", "gemini-test")
+    assert calls == []
