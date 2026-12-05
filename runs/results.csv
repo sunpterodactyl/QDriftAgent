@@ -1,0 +1,10 @@
+method,model,seed,hours,profile,qubit,run_id,in_spec_pct,overhead_pct,freq_error_mhz,mean_recovery_h,n_events_broke_spec,n_unrecovered,n_experiments,model_calls,prompt_tokens,output_tokens,wall_s
+agent,gemini-4-neon,1,48.0,superconducting.yaml,Q0,agent-gemini-4-neon-s1-Q0-48h-20261205-121705,92.374,2.101,0.52,1.868,2,0,55,123,829574,55733,925.9
+agent,gemini-4-neon,2,48.0,superconducting.yaml,Q0,agent-gemini-4-neon-s2-Q0-48h-20261205-121705,99.48,2.0,0.2797,0.299,1,0,43,111,740259,57416,210.1
+agent,gemini-4-neon,3,48.0,superconducting.yaml,Q0,agent-gemini-4-neon-s3-Q0-48h-20261205-121705,91.334,2.49,0.321,1.076,4,0,57,140,908168,60939,983.5
+fixed_schedule,,1,48.0,superconducting.yaml,Q0,fixed_schedule-s1-Q0-48h-20261205-122036,94.454,10.917,0.2833,1.368,2,0,36,0,0,0,0.1
+fixed_schedule,,2,48.0,superconducting.yaml,Q0,fixed_schedule-s2-Q0-48h-20261205-122036,94.281,10.917,0.3777,2.799,1,0,36,0,0,0,0.2
+fixed_schedule,,3,48.0,superconducting.yaml,Q0,fixed_schedule-s3-Q0-48h-20261205-122036,82.322,10.917,0.4344,2.159,4,0,36,0,0,0,0.1
+threshold,,1,48.0,superconducting.yaml,Q0,threshold-s1-Q0-48h-20261205-122036,97.4,2.309,0.5266,0.659,2,0,53,0,0,0,0.0
+threshold,,2,48.0,superconducting.yaml,Q0,threshold-s2-Q0-48h-20261205-122036,97.227,2.309,0.3519,0.799,1,0,53,0,0,0,0.0
+threshold,,3,48.0,superconducting.yaml,Q0,threshold-s3-Q0-48h-20261205-122036,94.107,4.128,0.3213,0.615,3,0,59,0,0,0,0.1
