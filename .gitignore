@@ -16,3 +16,6 @@ runs/preview/
 runs/chats/
 runs/*.lock
 runs/*.tmp
+
+# Old plain-JSON cache format (now runs/cache.json.gz)
+runs/cache.json

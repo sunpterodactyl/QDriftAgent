@@ -59,7 +59,7 @@ keep-calibrated/
   plots.py       # View helper: sweep plots, corrections timeline, device graph, eval chart
   explain.py     # View helper: plain-language fit verdicts, hover/popover help
   app.py         # View: Streamlit, five tabs + past-sessions sidebar
-  runs/          # one .jsonl per run, cache.json, results.csv, eval_chart.png
+  runs/          # one .jsonl per run, cache.json.gz, results*.csv, eval_chart*.png
   bus.py         # Controller: event bus that streams tool calls during a run
   tests/         # pytest; never calls Gemini (agent tested with a scripted model)
   Dockerfile

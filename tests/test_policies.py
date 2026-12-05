@@ -296,14 +296,13 @@ def test_cache_first_writer_wins(tmp_path, monkeypatch):
 
 
 def test_cache_merges_other_process_entries(tmp_path, monkeypatch):
-    import json
     import cache
-    path = tmp_path / "c.json"
+    path = tmp_path / "c.json.gz"
     monkeypatch.setattr(cache, "CACHE_PATH", path)
     monkeypatch.setattr(cache, "_mem", None)
     cache.put("k1", {"v": 1})
-    data = json.loads(path.read_text())
+    data = cache._read_file(path)
     data["k_other"] = {"v": "from another process"}   # written behind our back
-    path.write_text(json.dumps(data))
+    cache._write_file(path, data)
     cache.put("k2", {"v": 2})
-    assert set(json.loads(path.read_text())) == {"k1", "k2", "k_other"}
+    assert set(cache._read_file(path)) == {"k1", "k2", "k_other"}

@@ -136,7 +136,7 @@ The base scenario writes `runs/results.csv` and `runs/eval_chart.png`; other sce
 - Gemini's thought summaries (`include_thoughts`) are saved with each step and shown in the decision cards.
 - Every tool call carries a one-line `reason`, which is what you see in the feed and on chart hovers.
 - The agent and the baselines go through the same `tools.act` path, with the same limits and the same Step format.
-- Gemini responses are cached in `runs/cache.json` by request hash, so replaying a seed is deterministic and free. Set `AGENT_CACHE=0` to disable the cache.
+- Gemini responses are cached in `runs/cache.json.gz` (gzip-compressed JSON) by request hash, so re-running a seed with the same code and prompt is deterministic and free. Changing the prompt or `procedures.md` changes the requests, so they miss the cache. Saved runs always replay in the UI from their `.jsonl` logs, without the cache. Set `AGENT_CACHE=0` to disable the cache.
 
 ### Tests
 
