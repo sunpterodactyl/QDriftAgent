@@ -28,12 +28,14 @@ Given experiments, fitting tools and a memory, can a reasoning agent keep a qubi
 ## Architecture (MVC)
 
 - **Model:** `twin.py`, `fitting.py`, `memory.py`, `score.py`. State and rules, no UI, no Gemini.
-- **Controller:** `tools.py`, `agent.py`, `baselines.py`, `runner.py`, `cache.py`, `eval.py`. Decides what happens next.
+- **Controller:** `tools.py`, `bus.py`, `agent.py`, `baselines.py`, `runner.py`, `cache.py`, `eval.py`. Decides what happens next.
 - **View:** `app.py`, with `plots.py` and `explain.py` as helpers. Displays, never decides.
 
 Every policy (agent or baseline) is a generator that yields Steps. Live runs and replays share one view path.
 
-Orchestration: the harness owns the clock, and the agent owns episodes. Each simulated wake-up, the agent gets a short digest (clock, current params, its notebook, last few results, overhead so far). It calls tools until it calls `wait(hours)` or hits the step cap (8 per episode). Long-horizon memory lives in the notebook, not in the context window.
+Orchestration: the harness owns the clock, and the agent owns episodes. Each simulated wake-up, the agent gets a short digest (clock, current params, its notebook, last few results, overhead so far). It calls tools until it calls `wait(hours)` or hits the step cap (10 per episode). Long-horizon memory lives in the notebook, not in the context window.
+
+Gemini's job is diagnosis, not arithmetic. When something looks wrong it records a decision (observation, hypothesis, confidence, plan, a checkable prediction) before acting, and the code later checks the prediction and scores the diagnosis against the hidden truth. Gemini's thought summaries are kept with each step. Every tool call is published on an event bus (`bus.py`) as it starts and finishes, so the UI streams tool calls live. Only tool calls go on the bus.
 
 ## File skeleton
 
@@ -42,6 +44,7 @@ keep-calibrated/
   agent.md                   # this file
   procedures.md              # the method Gemini follows
   profiles/superconducting.yaml     # single qubit
+  profiles/superconducting_faults.yaml  # faults scenario: noise bursts, readout drift, TLS defects
   profiles/superconducting_5q.yaml  # 5-qubit device (extends the above; couplers are layout only)
   twin.py        # Model: hidden truth, drift, events, clock, experiments
   fitting.py     # Model: curve fits (lorentzian, rabi, ramsey)
@@ -57,6 +60,7 @@ keep-calibrated/
   explain.py     # View helper: plain-language fit verdicts, hover/popover help
   app.py         # View: Streamlit, five tabs + past-sessions sidebar
   runs/          # one .jsonl per run, cache.json, results.csv, eval_chart.png
+  bus.py         # Controller: event bus that streams tool calls during a run
   tests/         # pytest; never calls Gemini (agent tested with a scripted model)
   Dockerfile
   requirements.txt
@@ -69,11 +73,13 @@ keep-calibrated/
 
 **fitting.py:** `lorentzian(...)`, `rabi_curve(...)`, `ramsey_curve(...)`, `initial_guess(model, x, y)`, `fit(model, x, y) -> {params, stderr, residual, r2, ok, message}`.
 
-**memory.py:** `RunLog(run_id, method, seed)` with `append(step)`, `last(n)`, `query(filter)` (both strip `truth_at_step` by default). `Notebook` with `write(text, sim_time)`, `read()`. `public(step)`, `load_run(run_id)`, `list_runs()`.
+**memory.py:** `RunLog(run_id, method, seed)` with `append(step)`, `last(n)`, `query(filter)` (both strip `truth_at_step` by default). `Notebook` with `write(text, sim_time)`, `read()`. `public(step)`, `load_run(run_id)`, `list_runs()`, `decisions(steps)` (decision cards with prediction outcomes), saved chats.
 
-**score.py:** `annotate(twin)` (builds `truth_at_step`), `timeline(steps, until=None)`, `in_spec_fraction(steps)`, `overhead_fraction(steps)`, `recovery_times(steps, events)`, `freq_error(steps)`, `score_run(steps)`. Metrics are integrated on a 5-minute grid by rebuilding the twin from the run's start step, not sampled only at step times.
+**score.py:** `annotate(twin)` (builds `truth_at_step`), `timeline(steps, until=None)`, `in_spec_fraction(steps)`, `overhead_fraction(steps)`, `recovery_times(steps, events)`, `freq_error(steps)`, `wasted_recal_minutes(steps)`, `diagnosis(steps)`, `score_run(steps)`. Metrics are integrated on a 5-minute grid by rebuilding the twin from the run's start step, not sampled only at step times.
 
-**tools.py:** `TOOL_SCHEMAS`, `Context` (twin, log, notebook, run settings), `dispatch(name, args, ctx)`, `validate_args(name, args, ctx)`, `make_step(...)`, `act(ctx, tool, args, reason)`. `act` is the single tool path for the agent and the baselines.
+**tools.py:** `TOOL_SCHEMAS`, `Context` (twin, log, notebook, run settings), `dispatch(name, args, ctx)`, `validate_args(name, args, ctx)`, `make_step(...)`, `act(ctx, tool, args, reason)`, `HYPOTHESES`. `act` is the single tool path for the agent and the baselines, and publishes each call on the context's event bus.
+
+**bus.py:** `EventBus` with `subscribe(fn, replay=False)`, `publish(event)`, `tool_started(...)`, `tool_finished(...)`. Subscribers are called synchronously; a failing subscriber never stops a run.
 
 **cache.py:** `request_key(model, contents, tools)`, `get(key)`, `put(key, response)`, `cached_call(fn, model, contents, tools)`.
 
@@ -83,7 +89,7 @@ keep-calibrated/
 
 **runner.py:** `POLICIES`, `start_run(method, seed, hours, profile, qubit)`, `replay_run(run_id)`, `run_report(steps)`, `live_timeline(steps)`, `run_card(run_id)`, `compare_runs(...)`, `eval_results()`, `chat(...)`, plus developer views `explore_twin`, `device_view`, `calibrate_once`.
 
-**eval.py:** `run_grid(methods, seeds, hours)` (reuses matching completed saved runs unless `--fresh`), `write_results`, `read_results`, `summarise`, `main()`.
+**eval.py:** `run_grid(methods, seeds, hours)` (reuses matching completed saved runs unless `--fresh`), `results_path(profile, qubit)` (one results file per scenario), `write_results`, `read_results`, `summarise`, `print_status` (`--status`), `main()`.
 
 **plots.py:** `plot_result(result, fit)`, `plot_timeline(steps, truth_series)`, `plot_truth(...)`, `plot_corrections(steps, timeline)`, `plot_device_graph(view)`, `plot_compare_fidelity(entries)`, `plot_eval(rows)`.
 
@@ -96,11 +102,13 @@ keep-calibrated/
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | quick_check | none | P1 after the current pi-pulse, time cost |
+| readout_check | none | P1 with no pulse (the readout's false-1 rate), time cost |
 | run_spectroscopy | start, stop (GHz), points | data + plot |
 | run_rabi | max amplitude, points | data + plot |
 | run_ramsey | max wait (us), points, extra detuning (MHz) | data + plot |
-| fit | experiment id, model name | params, uncertainty, residual, R², ok, derived calibration candidates |
-| update_params | frequency, pi amplitude | confirmation |
+| fit | experiment id, model name (lorentzian, double_lorentzian, rabi, ramsey) | params, uncertainty, residual, R², ok, derived calibration candidates |
+| update_params | frequency, pi amplitude, flux offset (MHz) | old and new params |
+| record_decision | observation, hypothesis, confidence, plan, expect_p1_min | decision id |
 | write_note | text | confirmation |
 | read_log | last n or a filter | past experiments and fits |
 | wait | hours | new clock time; ends the episode |
@@ -109,7 +117,7 @@ Every tool also takes a required `reason` (one sentence), which becomes the Step
 
 ## Step format (one JSON line per step)
 
-run_id, method, seed, sim_time, tool, args, result_summary, reason (Gemini's one line; a fixed description for baselines), plot_path, current_params, truth_at_step (scorer and replay only), model_usage (agent steps only: calls, prompt and output tokens, cache hit).
+run_id, method, seed, sim_time, tool, args, result_summary, reason (Gemini's one line; a fixed description for baselines), plot_path, current_params, truth_at_step (scorer and replay only), model_usage (agent steps only: calls, prompt and output tokens, cache hit), thoughts (agent steps only: Gemini's thought summary for that model turn).
 
 - The first step of every run is `start`, whose args hold the run settings (method, hours, profile, qubit, and model for agent runs). The scorer rebuilds the twin from it.
 - `sim_time` is the clock after the tool finished.
@@ -120,6 +128,12 @@ run_id, method, seed, sim_time, tool, args, result_summary, reason (Gemini's one
 - Hidden: frequency f_q (GHz), drive strength k (sets the true pi amplitude), T1, T2.
 - Slow drift: random walk on f_q, slow creep on k.
 - Events: frequency jump of 1 to 3 MHz at a random hour; T1 drop for a few hours.
+- Faults scenario (`superconducting_faults.yaml`) adds faults that look alike but need different responses. Each has a forced window, so every seed contains one of each:
+  - **Noise burst** (10–14 h): the frequency shifts 1.5–3 MHz for 15–45 min, then reverts. Recalibrating during it is wrong once it ends.
+  - **Readout drift** (17–21 h): readout errors rise for 2–5 h. Measured P(1) falls while the qubit is fine. `readout_check` exposes it.
+  - **TLS defect** (25–31 h): a defect next to the qubit splits the line (avoided crossing) and caps fidelity at the driven state's qubit weight. Recalibrating cannot fix it; moving the qubit with flux can.
+  - **Flux:** a hidden gain of 0.9–1.1 between the flux offset and the frequency shift; dephasing grows with |flux|.
+- New fault kinds are drawn after the original events, so the base profile's events, and the committed single-qubit results, are unchanged.
 - Every experiment costs simulated minutes, scaled by points and shots. Binomial shot noise on every result.
 
 ## Metrics (fixed in advance)
@@ -129,12 +143,21 @@ run_id, method, seed, sim_time, tool, args, result_summary, reason (Gemini's one
 - Recovery time (h): hours from an event until back in spec
 - Frequency error (MHz): mean of the absolute difference between the estimate and the true f_q
 - Gemini cost: calls and tokens per run
+- Wasted recalibration (min): minutes of spectroscopy, Rabi or Ramsey started while the true fidelity was already at least 0.95 (all methods)
 
-Run grid: 3 methods x 3 seeds, 48 simulated hours each (demo runs use 12). Headline chart: in-spec % vs overhead %, by method.
+Diagnosis metrics (agent only, from `record_decision`; fixed before any faults run):
+- Observable events: freq_jump, noise_burst, readout_drift and tls_defect (t1_drop excluded), counted only if the policy measured something during [onset, onset + max(duration, 2 h)].
+- Judging window: [onset, onset + duration + 2 h].
+- Detection rate: share of observable events with any non-"healthy" hypothesis in the window.
+- Detection latency (h): onset to the first such hypothesis.
+- Diagnosis accuracy: share of observable events whose last non-healthy hypothesis in the window matches the event: freq_jump → frequency_jump, noise_burst → transient_noise, readout_drift → readout_degradation, tls_defect → tls_defect.
+- Prediction hit rate: share of decisions with `expect_p1_min` whose next quick_check read at least that value.
+
+Run grid: 3 methods x 3 seeds, 48 simulated hours each (demo runs use 12), run once per scenario (base profile and faults profile). Each scenario has its own results file. Headline chart: in-spec % vs overhead %, by method.
 
 ## UI (Streamlit, five tabs)
 
-1. **Live run:** controls, Run button, corrections timeline (truth vs calibration in use, experiment markers, correction stars, out-of-spec bands), plain-language step feed with Gemini's reasons, latest sweep with fit verdict, notebook, gauges, scorecard with truth revealed. Replay mode uses the same view.
+1. **Live run:** controls, Run button, corrections timeline (truth vs calibration in use, experiment markers, decision markers, correction stars, fault and out-of-spec bands). Three panels: **Tool calls** (streamed live from the event bus), **Decisions** (cards: observation, hypothesis, confidence, plan, prediction and outcome, plus Gemini's reasoning), and **Step feed**. Also the latest sweep with its fit verdict, notebook, gauges, and a scorecard with truth revealed (including diagnosis metrics and an event stream: each hidden fault, when the agent noticed it, and its diagnosis). Replay uses the same view. All views follow the sidebar's profile, qubit and seed.
 2. **Ask the agent:** chat with the agent about a run (truth-free, read-only).
 3. **Twin explorer:** hidden trajectory, manual calibration pass, device graph for multi-qubit profiles.
 4. **Compare:** the same seed run by all three methods, from saved runs, on a shared time axis.
